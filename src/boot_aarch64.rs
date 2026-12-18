@@ -202,17 +202,21 @@ impl MetalBootConfig {
     }
 }
 
+struct EarlyBootTables {
+    memory_map: Box<MemoryMap>,
+    madt: Box<MadtInfo>,
+    srat: Option<Box<SratInfo>>,
+    mcfg: Option<McfgInfo>,
+    topology: Box<CpuTopology>,
+}
+
 /// Stage-1 UEFI boot context immediately after `ExitBootServices`, ACPI
 /// discovery, and global heap installation, **before** switching to hardened
 /// W^X `TTBR0_EL1` page tables and booting SMP Application Processors via PSCI.
 pub struct MetalEarlyBoot<H: MetalHeapHooks> {
     heap: H,
     config: MetalBootConfig,
-    memory_map: MemoryMap,
-    madt: MadtInfo,
-    srat: Option<SratInfo>,
-    mcfg: Option<McfgInfo>,
-    topology: CpuTopology,
+    tables: Box<EarlyBootTables>,
     bsp_apic_id: u32,
     pl011_phys: PhysAddr,
     psci_use_hvc: bool,
@@ -225,9 +229,9 @@ impl<H: MetalHeapHooks> fmt::Debug for MetalEarlyBoot<H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalEarlyBoot")
             .field("bsp_apic_id", &self.bsp_apic_id)
-            .field("madt_cores", &self.topology.num_cores())
+            .field("madt_cores", &self.tables.topology.num_cores())
             .field("free_bytes", &self.free_bytes)
-            .field("has_mcfg", &self.mcfg.is_some())
+            .field("has_mcfg", &self.tables.mcfg.is_some())
             .field("psci_use_hvc", &self.psci_use_hvc)
             .finish_non_exhaustive()
     }
@@ -315,52 +319,6 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         let memory_map =
             parse_uefi_memory_map(mmap_bytes, desc_size).expect("parse UEFI memory map");
 
-        // SAFETY: Identity-mapped ACPI firmware tables.
-        let rsdp = parse_rsdp(unsafe { read_phys_slice(rsdp_phys, 36) }).expect("parse RSDP");
-        let root_sdt_phys = rsdp.xsdt_addr.unwrap_or(rsdp.rsdt_addr);
-        // SAFETY: Identity-mapped ACPI root SDT.
-        let root_bytes = unsafe { read_acpi_table(root_sdt_phys) };
-        let mut table_addrs = [PhysAddr::ZERO; 64];
-        let table_count =
-            parse_root_sdt_entries(root_bytes, &mut table_addrs).expect("parse ACPI root SDT");
-
-        let mut madt = None;
-        let mut srat = None;
-        let mut mcfg = None;
-        let mut spcr = None;
-        let mut fadt_arm = None;
-        for &addr in &table_addrs[..table_count] {
-            // SAFETY: Identity-mapped ACPI table.
-            let bytes = unsafe { read_acpi_table(addr) };
-            if let Ok((hdr, _)) = parse_sdt_header(bytes) {
-                match &hdr.signature {
-                    b"APIC" => madt = Some(parse_madt(bytes).expect("parse ACPI MADT")),
-                    b"SRAT" => srat = Some(parse_srat(bytes).expect("parse ACPI SRAT")),
-                    b"MCFG" => mcfg = Some(parse_mcfg(bytes).expect("parse ACPI MCFG")),
-                    b"SPCR" => spcr = parse_spcr(bytes).ok(),
-                    b"FACP" => fadt_arm = parse_fadt_arm(bytes).ok(),
-                    _ => {}
-                }
-            }
-        }
-
-        let pl011_phys = spcr
-            .and_then(|s| s.mmio_base)
-            .unwrap_or_else(|| PhysAddr::new(DEFAULT_QEMU_PL011_BASE));
-        set_pl011_base(pl011_phys);
-        if config.init_com1 {
-            // SAFETY: Identity-mapped PL011 MMIO base discovered via SPCR or QEMU default.
-            unsafe { Pl011Uart::from_phys(pl011_phys).init_if_disabled() };
-        }
-
-        let psci_use_hvc = fadt_arm.is_none_or(|f| !f.psci_compliant || f.psci_use_hvc);
-        PSCI_USE_HVC.store(psci_use_hvc, Ordering::Release);
-
-        let madt = madt.expect("ACPI MADT missing");
-        // SAFETY: Executing at EL1.
-        let bsp_apic_id = unsafe { current_mpidr_affinity_u32() };
-        let topology = CpuTopology::from_acpi(&madt, srat.as_ref(), bsp_apic_id);
-
         BSP_PER_CPU.bind_self_ptr();
         let expected_self = (&BSP_PER_CPU as *const PerCpuBlock) as usize;
         // SAFETY: EL1 pinned `'static` `BSP_PER_CPU` in `TPIDR_EL1`.
@@ -386,14 +344,25 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             heap.install_heap(frames, direct_map);
         }
 
+        // SAFETY: Executing at EL1.
+        let bsp_apic_id = unsafe { current_mpidr_affinity_u32() };
+        let memory_map = Box::new(memory_map);
+        // Parse ACPI tables into heap storage so ARM64 UEFI's 128 KiB boot stack stays tiny.
+        // SAFETY: Identity-mapped ACPI firmware tables.
+        let (tables, pl011_phys, psci_use_hvc) =
+            unsafe { Self::parse_acpi_boxed(rsdp_phys, memory_map, bsp_apic_id) };
+
+        set_pl011_base(pl011_phys);
+        if config.init_com1 {
+            // SAFETY: Identity-mapped PL011 MMIO base discovered via SPCR or QEMU default.
+            unsafe { Pl011Uart::from_phys(pl011_phys).init_if_disabled() };
+        }
+        PSCI_USE_HVC.store(psci_use_hvc, Ordering::Release);
+
         Self {
             heap,
             config,
-            memory_map,
-            madt,
-            srat,
-            mcfg,
-            topology,
+            tables,
             bsp_apic_id,
             pl011_phys,
             psci_use_hvc,
@@ -403,28 +372,79 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         }
     }
 
+    #[inline(never)]
+    unsafe fn parse_acpi_boxed(
+        rsdp_phys: PhysAddr,
+        memory_map: Box<MemoryMap>,
+        bsp_apic_id: u32,
+    ) -> (Box<EarlyBootTables>, PhysAddr, bool) {
+        // SAFETY: Identity-mapped ACPI firmware tables.
+        let rsdp = parse_rsdp(unsafe { read_phys_slice(rsdp_phys, 36) }).expect("parse RSDP");
+        let root_sdt_phys = rsdp.xsdt_addr.unwrap_or(rsdp.rsdt_addr);
+        // SAFETY: Identity-mapped ACPI root SDT.
+        let root_bytes = unsafe { read_acpi_table(root_sdt_phys) };
+        let mut table_addrs = [PhysAddr::ZERO; 64];
+        let table_count =
+            parse_root_sdt_entries(root_bytes, &mut table_addrs).expect("parse ACPI root SDT");
+
+        let mut madt: Option<Box<MadtInfo>> = None;
+        let mut srat: Option<Box<SratInfo>> = None;
+        let mut mcfg: Option<McfgInfo> = None;
+        let mut spcr = None;
+        let mut fadt_arm = None;
+        for &addr in &table_addrs[..table_count] {
+            // SAFETY: Identity-mapped ACPI table.
+            let bytes = unsafe { read_acpi_table(addr) };
+            if let Ok((hdr, _)) = parse_sdt_header(bytes) {
+                match &hdr.signature {
+                    b"APIC" => madt = Some(Box::new(parse_madt(bytes).expect("parse ACPI MADT"))),
+                    b"SRAT" => srat = Some(Box::new(parse_srat(bytes).expect("parse ACPI SRAT"))),
+                    b"MCFG" => mcfg = Some(parse_mcfg(bytes).expect("parse ACPI MCFG")),
+                    b"SPCR" => spcr = parse_spcr(bytes).ok(),
+                    b"FACP" => fadt_arm = parse_fadt_arm(bytes).ok(),
+                    _ => {}
+                }
+            }
+        }
+
+        let pl011_phys = spcr
+            .and_then(|s| s.mmio_base)
+            .unwrap_or_else(|| PhysAddr::new(DEFAULT_QEMU_PL011_BASE));
+        let psci_use_hvc = fadt_arm.is_none_or(|f| !f.psci_compliant || f.psci_use_hvc);
+        let madt = madt.expect("ACPI MADT missing");
+        let topology = Box::new(CpuTopology::from_acpi(&madt, srat.as_deref(), bsp_apic_id));
+        let tables = Box::new(EarlyBootTables {
+            memory_map,
+            madt,
+            srat,
+            mcfg,
+            topology,
+        });
+        (tables, pl011_phys, psci_use_hvc)
+    }
+
     /// Parsed ACPI MADT table.
     #[inline]
-    pub const fn madt(&self) -> &MadtInfo {
-        &self.madt
+    pub fn madt(&self) -> &MadtInfo {
+        &self.tables.madt
     }
 
     /// Optional parsed ACPI SRAT NUMA table.
     #[inline]
-    pub const fn srat(&self) -> Option<&SratInfo> {
-        self.srat.as_ref()
+    pub fn srat(&self) -> Option<&SratInfo> {
+        self.tables.srat.as_deref()
     }
 
     /// Optional parsed ACPI MCFG (PCIe ECAM) table.
     #[inline]
-    pub const fn mcfg(&self) -> Option<&McfgInfo> {
-        self.mcfg.as_ref()
+    pub fn mcfg(&self) -> Option<&McfgInfo> {
+        self.tables.mcfg.as_ref()
     }
 
     /// Discovered CPU and NUMA topology.
     #[inline]
-    pub const fn topology(&self) -> &CpuTopology {
-        &self.topology
+    pub fn topology(&self) -> &CpuTopology {
+        &self.tables.topology
     }
 
     /// Bootstrap Processor (Core 0) packed 32-bit MPIDR affinity ID.
@@ -461,11 +481,12 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
     /// boots all discovered MADT GICC AP cores via PSCI `CPU_ON`, and returns a
     /// live [`MetalKernel`].
     pub fn harden_and_boot_smp(self, extra_mmio: &[(PhysAddr, u64)]) -> MetalKernel<H> {
-        let gicd_phys = self.madt.gicd_addr.expect("ACPI MADT GICD missing");
+        let gicd_phys = self.tables.madt.gicd_addr.expect("ACPI MADT GICD missing");
         let max_cores = self.config.max_cores.max(1);
         let stack_pages = self.config.ap_stack_pages.max(2);
 
         let bsp_fallback_gicr = self
+            .tables
             .topology
             .cores()
             .iter()
@@ -473,7 +494,7 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             .and_then(|c| c.gicr_base_addr);
 
         let mut ap_cores: Vec<(u32, u32, u64, Option<PhysAddr>, u16)> = Vec::new();
-        for core in self.topology.cores() {
+        for core in self.tables.topology.cores() {
             if core.apic_id != self.bsp_apic_id && ap_cores.len() + 1 < max_cores {
                 let logical_id = (ap_cores.len() + 1) as u32;
                 ap_cores.push((
@@ -500,15 +521,15 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         let mut all_mmio: Vec<(PhysAddr, u64)> = Vec::with_capacity(extra_mmio.len() + 24);
         all_mmio.push((self.pl011_phys, PAGE_SIZE_4K));
         all_mmio.push((gicd_phys, 0x1_0000));
-        for r in self.madt.gicr_ranges() {
+        for r in self.tables.madt.gicr_ranges() {
             all_mmio.push((r.base_addr, u64::from(r.len)));
         }
-        for core in self.topology.cores() {
+        for core in self.tables.topology.cores() {
             if let Some(gicr) = core.gicr_base_addr {
                 all_mmio.push((gicr, 0x2_0000));
             }
         }
-        if let Some(mcfg) = &self.mcfg {
+        if let Some(mcfg) = &self.tables.mcfg {
             for r in mcfg.regions() {
                 let buses = u64::from(r.end_bus - r.start_bus) + 1;
                 all_mmio.push((r.base_addr, buses << 20));
@@ -536,7 +557,7 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         let hardened = self.heap.with_frame_provider(|prov| {
             build_aarch64_hardened_identity_tables(
                 prov,
-                &self.memory_map,
+                &self.tables.memory_map,
                 &all_mmio,
                 pe_map,
                 &guard_pages,
@@ -560,7 +581,7 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             install_exception_vectors();
             GicV3::init_distributor(gicd_phys);
             let _ = GicV3::init_redistributor_for_current_core(
-                self.madt.gicr_ranges(),
+                self.tables.madt.gicr_ranges(),
                 bsp_fallback_gicr,
             );
             GicV3::init_cpu_interface();
@@ -591,7 +612,7 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             unsafe {
                 boot_aps_psci(
                     self.psci_use_hvc,
-                    self.madt.gicr_ranges(),
+                    self.tables.madt.gicr_ranges(),
                     &clock,
                     &ap_specs,
                     ap_boot_entry,
@@ -609,10 +630,11 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             apic_ids.push(apic_id);
         }
 
+        let EarlyBootTables { mcfg, topology, .. } = *self.tables;
         MetalKernel {
             heap: self.heap,
-            mcfg: self.mcfg,
-            topology: self.topology,
+            mcfg,
+            topology,
             bsp_apic_id: self.bsp_apic_id,
             apic_ids,
             online_cores,
@@ -765,7 +787,7 @@ impl ShardContext {
 pub struct MetalKernel<H: MetalHeapHooks> {
     heap: H,
     mcfg: Option<McfgInfo>,
-    topology: CpuTopology,
+    topology: Box<CpuTopology>,
     bsp_apic_id: u32,
     apic_ids: Vec<u32>,
     online_cores: usize,
@@ -846,7 +868,7 @@ impl<H: MetalHeapHooks> MetalKernel<H> {
 
     /// Full ACPI CPU/NUMA topology.
     #[inline]
-    pub const fn topology(&self) -> &CpuTopology {
+    pub fn topology(&self) -> &CpuTopology {
         &self.topology
     }
 

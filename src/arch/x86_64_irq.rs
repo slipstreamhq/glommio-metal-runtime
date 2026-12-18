@@ -18,14 +18,22 @@ use core::{
 use glommio_core::time::{Clock, MonotonicInstant, NanosInstant};
 use glommio_metal_hal::{
     arch::x86_64::{
-        COM1_PORT, Serial16550, calibrate_tsc_from_cpuid, disable_interrupts, enable_interrupts,
-        enable_interrupts_and_halt, halt, has_tsc_deadline, inb, outb, rdtsc, read_gs_base,
-        write_gs_base, wrmsr,
+        COM1_PORT, Serial16550, calibrate_tsc_from_cpuid, cpuid_initial_apic_id,
+        disable_interrupts, enable_interrupts, enable_interrupts_and_halt, halt, has_tsc_deadline,
+        inb, outb, rdtsc, read_gs_base, write_gs_base, wrmsr,
     },
     tsc::TscCalibration,
 };
 
-use crate::{clock::MetalClock, driver::IdleStrategy, foreign_wake::ForeignWakeInbox};
+use crate::{
+    clock::MetalClock,
+    crash::{
+        CrashEvent, CrashKind, StackString, format_page_fault_flags, invoke_crash_hook,
+        maybe_invoke_exception_exit, x86_exception_name,
+    },
+    driver::IdleStrategy,
+    foreign_wake::ForeignWakeInbox,
+};
 
 /// Interrupt vector used for Local APIC timer wakeups.
 pub const TIMER_VECTOR: u8 = 0xEF;
@@ -360,19 +368,67 @@ define_device_irq_stubs! {
     device_irq_stub_63 => 63usize,
 }
 
+#[repr(C)]
+struct RawExceptionFrame {
+    rax: u64,
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rbp: u64,
+    r8: u64,
+    r9: u64,
+    r10: u64,
+    r11: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    vector: u64,
+    error_code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn exception_common_stub() {
+    naked_asm!(
+        "push r15",
+        "push r14",
+        "push r13",
+        "push r12",
+        "push r11",
+        "push r10",
+        "push r9",
+        "push r8",
+        "push rbp",
+        "push rdi",
+        "push rsi",
+        "push rdx",
+        "push rcx",
+        "push rbx",
+        "push rax",
+        "mov rdi, rsp",
+        "and rsp, -16",
+        "call {handler}",
+        handler = sym fatal_exception_handler,
+    );
+}
+
 macro_rules! exception_stub_no_err {
     ($name:ident, $vec:expr) => {
         #[unsafe(naked)]
         unsafe extern "C" fn $name() {
             naked_asm!(
-                "mov rdi, {vec}",
-                "xor esi, esi",
-                "mov rdx, qword ptr [rsp]",
-                "mov rcx, cr2",
-                "and rsp, -16",
-                "call {handler}",
+                "push 0",
+                "push {vec}",
+                "jmp {common}",
                 vec = const $vec,
-                handler = sym fatal_exception_handler,
+                common = sym exception_common_stub,
             );
         }
     };
@@ -383,31 +439,165 @@ macro_rules! exception_stub_with_err {
         #[unsafe(naked)]
         unsafe extern "C" fn $name() {
             naked_asm!(
-                "mov rdi, {vec}",
-                "mov rsi, qword ptr [rsp]",
-                "mov rdx, qword ptr [rsp + 8]",
-                "mov rcx, cr2",
-                "and rsp, -16",
-                "call {handler}",
+                "push {vec}",
+                "jmp {common}",
                 vec = const $vec,
-                handler = sym fatal_exception_handler,
+                common = sym exception_common_stub,
             );
         }
     };
 }
 
-exception_stub_no_err!(exc_de_stub, 0u64);
-exception_stub_no_err!(exc_ud_stub, 6u64);
-exception_stub_with_err!(exc_df_stub, 8u64);
-exception_stub_with_err!(exc_gp_stub, 13u64);
-exception_stub_with_err!(exc_pf_stub, 14u64);
+exception_stub_no_err!(exc_stub_0, 0u64);
+exception_stub_no_err!(exc_stub_1, 1u64);
+exception_stub_no_err!(exc_stub_2, 2u64);
+exception_stub_no_err!(exc_stub_3, 3u64);
+exception_stub_no_err!(exc_stub_4, 4u64);
+exception_stub_no_err!(exc_stub_5, 5u64);
+exception_stub_no_err!(exc_stub_6, 6u64);
+exception_stub_no_err!(exc_stub_7, 7u64);
+exception_stub_with_err!(exc_stub_8, 8u64);
+exception_stub_no_err!(exc_stub_9, 9u64);
+exception_stub_with_err!(exc_stub_10, 10u64);
+exception_stub_with_err!(exc_stub_11, 11u64);
+exception_stub_with_err!(exc_stub_12, 12u64);
+exception_stub_with_err!(exc_stub_13, 13u64);
+exception_stub_with_err!(exc_stub_14, 14u64);
+exception_stub_no_err!(exc_stub_15, 15u64);
+exception_stub_no_err!(exc_stub_16, 16u64);
+exception_stub_with_err!(exc_stub_17, 17u64);
+exception_stub_no_err!(exc_stub_18, 18u64);
+exception_stub_no_err!(exc_stub_19, 19u64);
+exception_stub_no_err!(exc_stub_20, 20u64);
+exception_stub_with_err!(exc_stub_21, 21u64);
+exception_stub_no_err!(exc_stub_22, 22u64);
+exception_stub_no_err!(exc_stub_23, 23u64);
+exception_stub_no_err!(exc_stub_24, 24u64);
+exception_stub_no_err!(exc_stub_25, 25u64);
+exception_stub_no_err!(exc_stub_26, 26u64);
+exception_stub_no_err!(exc_stub_27, 27u64);
+exception_stub_no_err!(exc_stub_28, 28u64);
+exception_stub_with_err!(exc_stub_29, 29u64);
+exception_stub_with_err!(exc_stub_30, 30u64);
+exception_stub_no_err!(exc_stub_31, 31u64);
 
-extern "sysv64" fn fatal_exception_handler(vector: u64, error_code: u64, rip: u64, cr2: u64) -> ! {
+const EXCEPTION_STUBS: [unsafe extern "C" fn(); 32] = [
+    exc_stub_0,
+    exc_stub_1,
+    exc_stub_2,
+    exc_stub_3,
+    exc_stub_4,
+    exc_stub_5,
+    exc_stub_6,
+    exc_stub_7,
+    exc_stub_8,
+    exc_stub_9,
+    exc_stub_10,
+    exc_stub_11,
+    exc_stub_12,
+    exc_stub_13,
+    exc_stub_14,
+    exc_stub_15,
+    exc_stub_16,
+    exc_stub_17,
+    exc_stub_18,
+    exc_stub_19,
+    exc_stub_20,
+    exc_stub_21,
+    exc_stub_22,
+    exc_stub_23,
+    exc_stub_24,
+    exc_stub_25,
+    exc_stub_26,
+    exc_stub_27,
+    exc_stub_28,
+    exc_stub_29,
+    exc_stub_30,
+    exc_stub_31,
+];
+
+extern "sysv64" fn fatal_exception_handler(frame: &RawExceptionFrame) -> ! {
+    // SAFETY: CPL 0 fatal exception handler reading control registers.
+    let (cr2, cr3) = unsafe {
+        disable_interrupts();
+        let cr2: u64;
+        let cr3: u64;
+        asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        (cr2, cr3)
+    };
+    let vector = frame.vector as u8;
+    let name = x86_exception_name(vector);
+    let apic_id = cpuid_initial_apic_id();
+
+    let mut summary = StackString::<256>::new();
+    let _ = write!(
+        summary,
+        "{name} (vec={vector}, err={:#x}, rip={:#018x}, cr2={:#018x}, apic={apic_id})",
+        frame.error_code, frame.rip, cr2
+    );
+    if vector == 14 {
+        let _ = summary.write_str(" [");
+        let _ = format_page_fault_flags(frame.error_code, &mut summary);
+        let _ = summary.write_str("]");
+    }
+
     let mut serial = Serial16550::new(COM1_PORT);
     let _ = writeln!(
         serial,
-        "\n[glommio-metal-runtime] FATAL CPU EXCEPTION vec={vector:#x} err={error_code:#x} rip={rip:#x} cr2={cr2:#x}"
+        "\n[glommio-metal-runtime] FATAL CPU EXCEPTION: {}",
+        summary.as_str()
     );
+    let _ = writeln!(
+        serial,
+        "  RIP={:#018x} RSP={:#018x} RFLAGS={:#018x} CS={:#06x} SS={:#06x}",
+        frame.rip, frame.rsp, frame.rflags, frame.cs, frame.ss
+    );
+    let _ = writeln!(
+        serial,
+        "  CR2={:#018x} CR3={:#018x} APIC={apic_id}",
+        cr2, cr3
+    );
+    let _ = writeln!(
+        serial,
+        "  RAX={:#018x} RBX={:#018x} RCX={:#018x} RDX={:#018x}",
+        frame.rax, frame.rbx, frame.rcx, frame.rdx
+    );
+    let _ = writeln!(
+        serial,
+        "  RSI={:#018x} RDI={:#018x} RBP={:#018x} R8 ={:#018x}",
+        frame.rsi, frame.rdi, frame.rbp, frame.r8
+    );
+    let _ = writeln!(
+        serial,
+        "  R9 ={:#018x} R10={:#018x} R11={:#018x} R12={:#018x}",
+        frame.r9, frame.r10, frame.r11, frame.r12
+    );
+    let _ = writeln!(
+        serial,
+        "  R13={:#018x} R14={:#018x} R15={:#018x}",
+        frame.r13, frame.r14, frame.r15
+    );
+
+    let event = CrashEvent {
+        kind: CrashKind::CpuException,
+        vector,
+        error_code: frame.error_code,
+        apic_id,
+        rip: frame.rip,
+        rsp: frame.rsp,
+        rflags: frame.rflags,
+        cr2,
+        cr3,
+        regs: [
+            frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp, frame.r8,
+            frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15,
+        ],
+        message: summary.as_str(),
+    };
+    invoke_crash_hook(&event);
+    maybe_invoke_exception_exit(0x11);
+
     loop {
         // SAFETY: Fatal CPL 0 halt loop.
         unsafe {
@@ -418,7 +608,9 @@ extern "sysv64" fn fatal_exception_handler(vector: u64, error_code: u64, rip: u6
 }
 
 /// Loads the shared 64-bit kernel GDT, populates the shared 64-bit IDT targeting
-/// [`KERNEL_CODE_SELECTOR`] (`0x08`), and loads it via `lidt`.
+/// [`KERNEL_CODE_SELECTOR`] (`0x08`) across all 32 CPU exception vectors
+/// (`0..=31`), APIC timer/IPI/spurious vectors, and 64 MSI-X device IRQ vectors
+/// (`0x40..=0x7F`), and loads it via `lidt`.
 ///
 /// # Safety
 ///
@@ -430,11 +622,9 @@ pub unsafe fn install_idt() {
     unsafe {
         load_kernel_gdt();
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
-        idt.entries[0] = IdtEntry::interrupt_gate(exc_de_stub as *const () as u64, cs);
-        idt.entries[6] = IdtEntry::interrupt_gate(exc_ud_stub as *const () as u64, cs);
-        idt.entries[8] = IdtEntry::interrupt_gate(exc_df_stub as *const () as u64, cs);
-        idt.entries[13] = IdtEntry::interrupt_gate(exc_gp_stub as *const () as u64, cs);
-        idt.entries[14] = IdtEntry::interrupt_gate(exc_pf_stub as *const () as u64, cs);
+        for (vec, stub) in EXCEPTION_STUBS.iter().enumerate() {
+            idt.entries[vec] = IdtEntry::interrupt_gate(*stub as *const () as u64, cs);
+        }
         idt.entries[TIMER_VECTOR as usize] =
             IdtEntry::interrupt_gate(timer_irq_stub as *const () as u64, cs);
         idt.entries[WAKE_IPI_VECTOR as usize] =

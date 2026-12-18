@@ -654,3 +654,63 @@ fn device_irq_64_slots_cover_high_bits_31_32_63() {
         }
     });
 }
+
+#[test]
+fn crash_hook_invokes_once_with_reentrancy_guard_and_decodes_pf_flags() {
+    use core::fmt::Write as _;
+
+    use crate::{
+        CrashEvent, CrashKind, StackString, clear_crash_hook, crash::reset_crash_guard_for_test,
+        format_page_fault_flags, invoke_crash_hook, set_crash_hook, x86_exception_name,
+    };
+
+    assert_eq!(x86_exception_name(6), "#UD Invalid Opcode");
+    assert_eq!(x86_exception_name(8), "#DF Double Fault");
+    assert_eq!(x86_exception_name(13), "#GP General Protection");
+    assert_eq!(x86_exception_name(14), "#PF Page Fault");
+
+    let mut pf = StackString::<64>::new();
+    // Present + Write + Kernel (W^X violation on `.rodata` / `.text`).
+    format_page_fault_flags(0x03, &mut pf).unwrap();
+    assert_eq!(pf.as_str(), "PRESENT WRITE KERNEL");
+
+    let mut pf_nx = StackString::<64>::new();
+    // Present + Instruction Fetch + Kernel (NX violation).
+    format_page_fault_flags(0x11, &mut pf_nx).unwrap();
+    assert_eq!(pf_nx.as_str(), "PRESENT INSN_FETCH KERNEL");
+
+    // Verify StackString safely truncates at UTF-8 boundary without panicking.
+    let mut tiny = StackString::<5>::new();
+    let _ = write!(tiny, "ab🦀cd");
+    assert_eq!(tiny.as_str(), "ab");
+
+    static SEEN_VECTOR: AtomicUsize = AtomicUsize::new(0);
+    static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn test_hook(ev: &CrashEvent<'_>) {
+        CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+        SEEN_VECTOR.store(usize::from(ev.vector), Ordering::SeqCst);
+    }
+
+    reset_crash_guard_for_test();
+    set_crash_hook(test_hook);
+    let ev = CrashEvent {
+        kind: CrashKind::CpuException,
+        vector: 14,
+        error_code: 3,
+        apic_id: 2,
+        rip: 0xDEAD_BEEF,
+        rsp: 0x1000_0000,
+        rflags: 0x202,
+        cr2: 0xCAFE_BABE,
+        cr3: 0x5000,
+        regs: [0; 15],
+        message: "test #PF",
+    };
+    invoke_crash_hook(&ev);
+    // Second invocation must be suppressed by atomic re-entrancy guard.
+    invoke_crash_hook(&ev);
+    assert_eq!(CALL_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(SEEN_VECTOR.load(Ordering::SeqCst), 14);
+    clear_crash_hook();
+    reset_crash_guard_for_test();
+}

@@ -65,6 +65,7 @@ use crate::{
         },
         x86_64_smp::{ApStartSpec, TRAMPOLINE_PHYS, boot_aps, park_ap_forever},
     },
+    crash::{CrashEvent, CrashKind, StackString, invoke_crash_hook},
     install_ipi_sender,
 };
 
@@ -931,8 +932,28 @@ impl<H: MetalHeapHooks> MetalKernel<H> {
     }
 }
 
-/// Writes `info` to COM1 serial (`0x3F8`), disables interrupts, and halts
-/// permanently. Suitable as a one-line body for a bare-metal `#[panic_handler]`.
+fn emit_panic_crash_event(info: &PanicInfo<'_>, tag: &str) {
+    let mut msg = StackString::<512>::new();
+    let _ = write!(msg, "[{tag}] PANIC: {info}");
+    let event = CrashEvent {
+        kind: CrashKind::Panic,
+        vector: 0xFF,
+        error_code: 0,
+        apic_id: cpuid_initial_apic_id(),
+        rip: 0,
+        rsp: 0,
+        rflags: 0,
+        cr2: 0,
+        cr3: 0,
+        regs: [0; 15],
+        message: msg.as_str(),
+    };
+    invoke_crash_hook(&event);
+}
+
+/// Writes `info` to COM1 serial (`0x3F8`), invokes any registered
+/// [`crate::CrashHook`], disables interrupts, and halts permanently. Suitable
+/// as a one-line body for a bare-metal `#[panic_handler]`.
 ///
 /// # Safety
 ///
@@ -944,12 +965,14 @@ pub unsafe fn panic_to_com1_and_halt(info: &PanicInfo<'_>, tag: &str) -> ! {
         disable_interrupts();
     }
     let _ = writeln!(serial, "[{tag}] PANIC: {info}");
+    emit_panic_crash_event(info, tag);
     // SAFETY: CPL 0 permanent halt.
     unsafe { halt_forever() }
 }
 
-/// Writes `info` to COM1 serial (`0x3F8`), disables interrupts, and terminates
-/// QEMU via `isa-debug-exit` (`exit_code`).
+/// Writes `info` to COM1 serial (`0x3F8`), invokes any registered
+/// [`crate::CrashHook`], disables interrupts, and terminates QEMU via
+/// `isa-debug-exit` (`exit_code`).
 ///
 /// # Safety
 ///
@@ -960,7 +983,11 @@ pub unsafe fn panic_to_com1_and_qemu_exit(info: &PanicInfo<'_>, tag: &str, exit_
     // SAFETY: Caller guarantees CPL 0 QEMU execution with `isa-debug-exit`.
     unsafe {
         disable_interrupts();
-        let _ = writeln!(serial, "[{tag}] PANIC: {info}");
+    }
+    let _ = writeln!(serial, "[{tag}] PANIC: {info}");
+    emit_panic_crash_event(info, tag);
+    // SAFETY: Caller guarantees CPL 0 QEMU execution with `isa-debug-exit`.
+    unsafe {
         qemu_debug_exit(exit_code);
     }
 }

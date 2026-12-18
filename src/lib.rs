@@ -30,6 +30,7 @@ pub mod backend;
 pub mod boot;
 pub mod channel;
 pub mod clock;
+pub mod crash;
 pub mod driver;
 pub mod foreign_wake;
 pub mod irq;
@@ -52,6 +53,11 @@ pub use crate::{
         TryRecvError, TrySendError, metal_channel, metal_oneshot, metal_unbounded_channel,
     },
     clock::{MetalClock, hardware_tick_reader},
+    crash::{
+        CrashEvent, CrashHook, CrashKind, ExceptionExitHook, StackString, clear_crash_hook,
+        clear_exception_exit_hook, format_page_fault_flags, invoke_crash_hook,
+        maybe_invoke_exception_exit, set_crash_hook, set_exception_exit_hook, x86_exception_name,
+    },
     driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},
     foreign_wake::{ForeignWakeInbox, install_ipi_sender},
     irq::{

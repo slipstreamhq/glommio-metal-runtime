@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+qemu-runtime-smoke/target
+qemu-runtime-smoke/Cargo.lock
+*.img
+*.efi
+*.log

@@ -1,0 +1,19 @@
+[package]
+name = "glommio-metal-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0 OR MIT"
+description = "Pure-Rust no_std + alloc bare-metal Glommio runtime (Layer 1) implementing glommio-core over glommio-metal-hal"
+repository = "https://github.com/slipstreamhq/glommio-metal-runtime"
+keywords = ["no-std", "bare-metal", "async", "glommio", "thread-per-core"]
+categories = ["no-std", "asynchronous", "os"]
+
+[features]
+default = ["actor-core"]
+actor-core = ["dep:actor-core"]
+
+[dependencies]
+actor-core = { version = "0.2.2", default-features = false, optional = true }
+glommio-core = { git = "https://github.com/glommio/glommio.git", rev = "689063b8", default-features = false }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "85b5888", default-features = false, features = ["alloc"] }

@@ -1,0 +1,82 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    name: Host Tests, Bare-Metal Targets, Clippy & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-none, x86_64-unknown-uefi, aarch64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Host tests
+        run: cargo test
+
+      - name: Bare-metal cross-target checks
+        run: |
+          cargo check --no-default-features
+          cargo check --target x86_64-unknown-none
+          cargo check --target x86_64-unknown-uefi
+          cargo check --target aarch64-unknown-none
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps
+
+  qemu-smoke:
+    name: Live QEMU + OVMF Runtime Smoke Boot
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-unknown-uefi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: qemu-runtime-smoke -> qemu-runtime-smoke/target
+      - name: Install QEMU and OVMF
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 ovmf
+      - name: Lint smoke binary
+        working-directory: qemu-runtime-smoke
+        run: cargo clippy --target x86_64-unknown-uefi -- -D warnings
+      - name: Boot glommio-metal-runtime-smoke in QEMU
+        run: bash ./scripts/run-qemu-smoke.sh
+
+  msrv:
+    name: MSRV (1.92)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: x86_64-unknown-none, aarch64-unknown-none
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV
+        run: |
+          cargo check --no-default-features
+          cargo check
+          cargo check --target x86_64-unknown-none
+          cargo check --target aarch64-unknown-none

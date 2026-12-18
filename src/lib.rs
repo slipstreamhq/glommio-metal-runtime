@@ -1,0 +1,50 @@
+//! # `glommio-metal-runtime`
+//!
+//! Pure-Rust `#![no_std]` + `alloc` bare-metal Glommio runtime (Layer 1)
+//! implementing `glommio-core` (`ExecutorBackend`, `ReactorDriver`,
+//! `LocalContextSlot`, `ForeignWake`) and optional `actor-core`
+//! (`ActorRuntime`) over [`glommio_metal_hal`].
+//!
+//! ## Safety & Architecture Boundary
+//!
+//! Algorithmic and runtime orchestration modules (`clock`, `foreign_wake`,
+//! `driver`, `actor`) use `#![forbid(unsafe_code)]`. Hardware-facing `unsafe`
+//! is confined to `sync` (`SpinLock`), `backend` (`LocalContextSlot` `%gs:0` /
+//! `TPIDR_EL1` binding), and `arch::x86_64_irq` (64-bit IDT, PIT TSC
+//! calibration, and Local APIC TSC-deadline / `STI; HLT` idle parking).
+
+#![no_std]
+#![warn(missing_docs, missing_debug_implementations)]
+
+extern crate alloc;
+
+#[cfg(not(any(target_os = "none", target_os = "uefi")))]
+extern crate std;
+
+#[cfg(feature = "actor-core")]
+pub mod actor;
+pub mod arch;
+pub mod backend;
+pub mod clock;
+pub mod driver;
+pub mod foreign_wake;
+mod sync;
+#[cfg(test)]
+mod tests;
+
+#[cfg(feature = "actor-core")]
+pub use crate::actor::{MetalActorRuntime, MetalSleep};
+pub use crate::{
+    backend::{
+        MetalBackend, MetalContextSlot, MetalExecutor, MetalExecutorConfig, MetalForeignWake,
+        MetalReactor, MetalTimer, WeakMetalBackend, create_task_queue, current_executor_id,
+        current_reactor, executor_stats, need_preempt, now, remove_task_queue, sleep, spawn_local,
+        spawn_local_into, task_queue_stats, timeout, timer, yield_if_needed, yield_now,
+    },
+    clock::{MetalClock, hardware_tick_reader},
+    driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},
+    foreign_wake::{ForeignWakeInbox, install_ipi_sender},
+};
+
+pub use glommio_core;
+pub use glommio_metal_hal;

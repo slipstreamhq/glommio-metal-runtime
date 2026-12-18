@@ -1,0 +1,20 @@
+[package]
+name         = "glommio-metal-runtime-smoke"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.100"
+license      = "Apache-2.0 OR MIT"
+publish      = false
+
+[dependencies]
+actor-core = { version = "0.2.2", default-features = false }
+glommio-core = { git = "https://github.com/glommio/glommio.git", rev = "689063b8", default-features = false }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "85b5888", default-features = false, features = ["alloc"] }
+glommio-metal-runtime = { path = ".." }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "85b5888" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

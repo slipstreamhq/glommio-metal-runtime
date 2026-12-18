@@ -48,8 +48,8 @@ pub use crate::{
     },
     channel::{
         MetalOneshotReceiver, MetalOneshotSender, MetalReceiver, MetalRecvBatchFuture,
-        MetalRecvFuture, MetalSendFuture, MetalSender, RecvError, SendError, TryRecvError,
-        TrySendError, metal_channel, metal_oneshot, metal_unbounded_channel,
+        MetalRecvFuture, MetalSendFuture, MetalSender, MetalTakeCell, RecvError, SendError,
+        TryRecvError, TrySendError, metal_channel, metal_oneshot, metal_unbounded_channel,
     },
     clock::{MetalClock, hardware_tick_reader},
     driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},

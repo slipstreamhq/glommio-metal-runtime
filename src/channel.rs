@@ -710,3 +710,50 @@ pub fn metal_unbounded_channel<T>() -> (MetalSender<T>, MetalReceiver<T>) {
         MetalReceiver { inner },
     )
 }
+
+/// Thread-safe take-once cell for transferring non-`Clone` per-core resources
+/// (such as a [`MetalReceiver`] or per-core NVMe I/O queue) through a shared
+/// `Arc<S>` into [`crate::boot::MetalKernel::run_bsp_and_aps`] or
+/// [`crate::boot::MetalKernel::run_sharded`].
+pub struct MetalTakeCell<T> {
+    slot: SpinLock<Option<T>>,
+}
+
+impl<T> fmt::Debug for MetalTakeCell<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetalTakeCell")
+            .field("present", &self.slot.lock().is_some())
+            .finish()
+    }
+}
+
+impl<T> MetalTakeCell<T> {
+    /// Creates a [`MetalTakeCell`] holding `value`.
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self {
+            slot: SpinLock::new(Some(value)),
+        }
+    }
+
+    /// Creates an empty [`MetalTakeCell`].
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            slot: SpinLock::new(None),
+        }
+    }
+
+    /// Takes ownership of the stored value at most once, returning `None` if
+    /// already taken.
+    #[inline]
+    pub fn take(&self) -> Option<T> {
+        self.slot.lock().take()
+    }
+
+    /// Returns `true` if a value is still present.
+    #[inline]
+    pub fn is_some(&self) -> bool {
+        self.slot.lock().is_some()
+    }
+}

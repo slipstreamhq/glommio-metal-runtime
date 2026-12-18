@@ -520,7 +520,13 @@ fn metal_channel_and_oneshot_cross_executor_request_reply_and_batch_drain() {
 fn metal_channel_bounded_backpressure_cancellation_and_close_semantics() {
     use crate::{RecvError, TryRecvError, TrySendError, metal_channel, metal_oneshot};
 
-    // 1. Oneshot sender drop & receiver drop edge cases.
+    // 1. Oneshot sender drop & receiver drop edge cases + MetalTakeCell.
+    let cell = crate::MetalTakeCell::new(77u32);
+    assert!(cell.is_some());
+    assert_eq!(cell.take(), Some(77));
+    assert!(!cell.is_some());
+    assert_eq!(cell.take(), None);
+
     let (otx, orx) = metal_oneshot::<u32>();
     drop(otx);
     let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));

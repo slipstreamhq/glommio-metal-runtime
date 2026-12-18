@@ -28,6 +28,9 @@ pub mod arch;
 pub mod backend;
 #[cfg(target_arch = "x86_64")]
 pub mod boot;
+#[cfg(target_arch = "aarch64")]
+#[path = "boot_aarch64.rs"]
+pub mod boot;
 pub mod channel;
 pub mod clock;
 pub mod crash;
@@ -54,8 +57,9 @@ pub use crate::{
     },
     clock::{MetalClock, hardware_tick_reader},
     crash::{
-        CrashEvent, CrashHook, CrashKind, ExceptionExitHook, StackString, clear_crash_hook,
-        clear_exception_exit_hook, format_page_fault_flags, invoke_crash_hook,
+        CrashEvent, CrashHook, CrashKind, ExceptionExitHook, StackString,
+        aarch64_exception_class_name, clear_crash_hook, clear_exception_exit_hook,
+        format_aarch64_esr, format_page_fault_flags, invoke_crash_hook,
         maybe_invoke_exception_exit, set_crash_hook, set_exception_exit_hook, x86_exception_name,
     },
     driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},

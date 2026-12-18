@@ -713,4 +713,17 @@ fn crash_hook_invokes_once_with_reentrancy_guard_and_decodes_pf_flags() {
     assert_eq!(SEEN_VECTOR.load(Ordering::SeqCst), 14);
     clear_crash_hook();
     reset_crash_guard_for_test();
+
+    // Verify ARM64 ESR_EL1 Data Abort (EC=0x25, WnR=1, DFSC=0x0F Permission Fault L3).
+    assert_eq!(
+        crate::aarch64_exception_class_name(0x25),
+        "Data Abort (Same EL)"
+    );
+    let mut esr_out = StackString::<128>::new();
+    let esr = (0x25u64 << 26) | (1 << 6) | 0x0F;
+    crate::format_aarch64_esr(esr, &mut esr_out).unwrap();
+    assert_eq!(
+        esr_out.as_str(),
+        "EC=0x25 (Data Abort (Same EL)) WRITE PERMISSION_FAULT(L3, FSC=0x0f)"
+    );
 }

@@ -228,3 +228,63 @@ pub fn format_page_fault_flags(error_code: u64, out: &mut impl fmt::Write) -> fm
     }
     Ok(())
 }
+
+/// Returns the ARMv8-A architectural name for an `ESR_EL1.EC` Exception Class
+/// (`bits 31:26`, `0x00..=0x3F`).
+pub const fn aarch64_exception_class_name(ec: u8) -> &'static str {
+    match ec {
+        0x00 => "Unknown Reason",
+        0x01 => "Trapped WFI/WFE",
+        0x07 => "FP/SIMD Access Trap",
+        0x0E => "Illegal Execution State",
+        0x15 => "SVC (AArch64)",
+        0x16 => "HVC (AArch64)",
+        0x17 => "SMC (AArch64)",
+        0x18 => "Trapped MSR/MRS/System",
+        0x20 => "Instruction Abort (Lower EL)",
+        0x21 => "Instruction Abort (Same EL)",
+        0x22 => "PC Alignment Fault",
+        0x24 => "Data Abort (Lower EL)",
+        0x25 => "Data Abort (Same EL)",
+        0x26 => "SP Alignment Fault",
+        0x2C => "Trapped Floating-Point",
+        0x2F => "SError Interrupt",
+        0x30 => "Breakpoint (Lower EL)",
+        0x31 => "Breakpoint (Same EL)",
+        0x34 => "Watchpoint (Lower EL)",
+        0x35 => "Watchpoint (Same EL)",
+        0x3C => "BRK Instruction",
+        _ => "AArch64 Synchronous Exception",
+    }
+}
+
+/// Formats an ARMv8 `ESR_EL1` syndrome register into a concise human-readable
+/// summary (including `READ`/`WRITE` and Data/Instruction Fault Status Code).
+pub fn format_aarch64_esr(esr: u64, out: &mut impl fmt::Write) -> fmt::Result {
+    let ec = ((esr >> 26) & 0x3F) as u8;
+    let iss = esr & 0x01FF_FFFF;
+    write!(out, "EC={ec:#04x} ({})", aarch64_exception_class_name(ec))?;
+    if matches!(ec, 0x20 | 0x21 | 0x24 | 0x25) {
+        if matches!(ec, 0x24 | 0x25) {
+            let rw = if (iss & (1 << 6)) != 0 {
+                "WRITE"
+            } else {
+                "READ"
+            };
+            write!(out, " {rw}")?;
+        }
+        let fsc = (iss & 0x3F) as u8;
+        let fsc_name = match fsc {
+            0x04..=0x07 => "TRANSLATION_FAULT",
+            0x08..=0x0B => "ACCESS_FLAG_FAULT",
+            0x0C..=0x0F => "PERMISSION_FAULT",
+            0x21 => "ALIGNMENT_FAULT",
+            _ => "ABORT",
+        };
+        let level = fsc & 0x3;
+        write!(out, " {fsc_name}(L{level}, FSC={fsc:#04x})")?;
+    } else {
+        write!(out, " ISS={iss:#08x}")?;
+    }
+    Ok(())
+}

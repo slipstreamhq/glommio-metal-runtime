@@ -62,12 +62,52 @@ use crate::{
     arch::{
         x86_64_irq::{
             ApicHltIdle, WAKE_IPI_VECTOR, calibrate_tsc, init_local_apic_timer, install_idt,
+            ipi_irq_count as arch_ipi_irq_count, timer_irq_count as arch_timer_irq_count,
         },
         x86_64_smp::{ApStartSpec, TRAMPOLINE_PHYS, boot_aps, park_ap_forever},
     },
     crash::{CrashEvent, CrashKind, StackString, invoke_crash_hook},
     install_ipi_sender,
 };
+
+/// Architecture-neutral bare-metal serial console (`COM1` on `x86_64`, `PL011`
+/// on `aarch64`).
+#[derive(Debug, Clone, Copy)]
+pub struct MetalSerial(Serial16550);
+
+impl MetalSerial {
+    /// Opens the active COM1 (`0x3F8`) serial console.
+    #[inline]
+    pub const fn new() -> Self {
+        Self(Serial16550::new(COM1_PORT))
+    }
+}
+
+impl Default for MetalSerial {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Write for MetalSerial {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write_str(s)
+    }
+}
+
+/// Returns the total number of timer IRQs serviced (`TIMER_VECTOR` on `x86_64`).
+#[inline]
+pub fn timer_irq_count() -> u64 {
+    arch_timer_irq_count()
+}
+
+/// Returns the total number of cross-core wake IPIs serviced (`WAKE_IPI_VECTOR` on `x86_64`).
+#[inline]
+pub fn ipi_irq_count() -> u64 {
+    arch_ipi_irq_count()
+}
 
 /// Default upper limit on discovered SMP cores (`1..=64`).
 pub const DEFAULT_MAX_CORES: usize = 64;
@@ -990,6 +1030,28 @@ pub unsafe fn panic_to_com1_and_qemu_exit(info: &PanicInfo<'_>, tag: &str, exit_
     unsafe {
         qemu_debug_exit(exit_code);
     }
+}
+
+/// Architecture-neutral alias for [`panic_to_com1_and_halt`].
+///
+/// # Safety
+///
+/// Must only be called at CPL 0 on x86_64 with COM1 I/O ports accessible.
+#[inline]
+pub unsafe fn panic_to_serial_and_halt(info: &PanicInfo<'_>, tag: &str) -> ! {
+    // SAFETY: Caller satisfies `panic_to_com1_and_halt` contract.
+    unsafe { panic_to_com1_and_halt(info, tag) }
+}
+
+/// Architecture-neutral alias for [`panic_to_com1_and_qemu_exit`].
+///
+/// # Safety
+///
+/// Must only be called at CPL 0 inside QEMU configured with `isa-debug-exit`.
+#[inline]
+pub unsafe fn panic_to_serial_and_exit(info: &PanicInfo<'_>, tag: &str, exit_code: u32) -> ! {
+    // SAFETY: Caller satisfies `panic_to_com1_and_qemu_exit` contract.
+    unsafe { panic_to_com1_and_qemu_exit(info, tag, exit_code) }
 }
 
 /// Disables interrupts and halts the current core permanently.

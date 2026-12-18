@@ -28,6 +28,7 @@ pub mod backend;
 pub mod clock;
 pub mod driver;
 pub mod foreign_wake;
+pub mod irq;
 mod sync;
 #[cfg(test)]
 mod tests;
@@ -44,6 +45,10 @@ pub use crate::{
     clock::{MetalClock, hardware_tick_reader},
     driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},
     foreign_wake::{ForeignWakeInbox, install_ipi_sender},
+    irq::{
+        DEVICE_IRQ_SLOTS, DEVICE_IRQ_VECTOR_BASE, DeviceIrqWait, IrqWaitOutcome, device_irq_count,
+        device_irq_vector, signal_device_irq, total_device_irq_count, wait_for_device_irq,
+    },
 };
 
 pub use glommio_core;

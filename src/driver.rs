@@ -16,7 +16,11 @@ use glommio_core::{
     time::{Clock, MonotonicInstant, NanosInstant},
 };
 
-use crate::{clock::MetalClock, foreign_wake::ForeignWakeInbox};
+use crate::{
+    clock::MetalClock,
+    foreign_wake::ForeignWakeInbox,
+    irq::{DeviceIrqRegistry, take_pending_device_irqs},
+};
 
 /// Strategy executed by [`MetalReactorDriver`] when the core has no runnable
 /// tasks and enters idle sleep (`may_sleep == true`).
@@ -50,7 +54,7 @@ impl IdleStrategy for SpinIdle {
         inbox: &ForeignWakeInbox,
     ) -> bool {
         loop {
-            if inbox.has_pending() {
+            if inbox.has_pending() || inbox.has_pending_device_irq() {
                 return true;
             }
             if let Some(dl) = deadline
@@ -104,6 +108,7 @@ pub struct MetalReactorDriver {
     idle: Arc<dyn IdleStrategy>,
     hw_preempt: Arc<dyn HardwarePreemptHook>,
     waker_scratch: RefCell<Vec<Waker>>,
+    irq_waiters: RefCell<DeviceIrqRegistry>,
     /// Currently active slice latency sensitivity (`None` outside a slice).
     slice_latency_sensitive: Cell<Option<bool>>,
     /// Lazy userspace preemption deadline for the current round.
@@ -143,6 +148,7 @@ impl MetalReactorDriver {
             idle,
             hw_preempt,
             waker_scratch: RefCell::new(Vec::new()),
+            irq_waiters: RefCell::new(DeviceIrqRegistry::new()),
             slice_latency_sensitive: Cell::new(None),
             preempt_deadline: Cell::new(None),
             latency_deadline: Cell::new(None),
@@ -164,9 +170,58 @@ impl MetalReactorDriver {
         self.slice_latency_sensitive.replace(next)
     }
 
-    /// Closes the foreign-wake inbox during executor shutdown.
+    /// Closes the foreign-wake inbox and drops any parked device-IRQ waiters
+    /// during executor shutdown (outside all `RefCell` borrows).
     pub(crate) fn close_foreign_wakes(&self) {
+        let mut leftover = Vec::new();
+        self.irq_waiters.borrow_mut().clear_all(&mut leftover);
+        self.inbox.set_watched_irq_mask(0);
+        drop(leftover);
         self.inbox.close_and_drain();
+    }
+
+    #[inline]
+    pub(crate) fn is_irq_slot_empty(&self, slot: u8) -> bool {
+        self.irq_waiters.borrow().is_slot_empty(slot)
+    }
+
+    pub(crate) fn register_irq_waiter(&self, slot: u8, waker: Waker) -> u64 {
+        let (id, mask) = self.irq_waiters.borrow_mut().register(slot, waker);
+        self.inbox.set_watched_irq_mask(mask);
+        id
+    }
+
+    pub(crate) fn refresh_irq_waiter(&self, slot: u8, id: u64, waker: &Waker) -> bool {
+        self.irq_waiters.borrow_mut().refresh_waker(slot, id, waker)
+    }
+
+    pub(crate) fn cancel_irq_waiter(&self, slot: u8, id: u64) {
+        let mask = self.irq_waiters.borrow_mut().cancel(slot, id);
+        self.inbox.set_watched_irq_mask(mask);
+    }
+
+    fn drain_device_irqs(&self) -> usize {
+        let watched = self.irq_waiters.borrow().active_mask();
+        let fired = take_pending_device_irqs(watched);
+        if fired == 0 {
+            return 0;
+        }
+        let mut scratch = core::mem::take(&mut *self.waker_scratch.borrow_mut());
+        let new_mask = self
+            .irq_waiters
+            .borrow_mut()
+            .drain_fired(fired, &mut scratch);
+        self.inbox.set_watched_irq_mask(new_mask);
+
+        let woke = scratch.len();
+        for waker in scratch.drain(..) {
+            waker.wake();
+        }
+        let mut slot = self.waker_scratch.borrow_mut();
+        if scratch.capacity() > slot.capacity() {
+            *slot = scratch;
+        }
+        woke
     }
 }
 
@@ -214,11 +269,13 @@ impl ReactorDriver for MetalReactorDriver {
     #[inline]
     fn process_remote_events(&self) -> usize {
         let mut scratch = core::mem::take(&mut *self.waker_scratch.borrow_mut());
-        let woke = self.inbox.drain_and_wake(&mut scratch);
+        let mut woke = self.inbox.drain_and_wake(&mut scratch);
         let mut slot = self.waker_scratch.borrow_mut();
         if scratch.capacity() > slot.capacity() {
             *slot = scratch;
         }
+        drop(slot);
+        woke += self.drain_device_irqs();
         woke
     }
 
@@ -275,6 +332,11 @@ impl ReactorDriver for MetalReactorDriver {
         // upcoming non-sleeping pass handles due timers cleanly without premature preemption.
         self.hw_preempt.clear_preempt_flag();
         self.preempted.set(false);
+        if !parked {
+            // If a device IRQ raced in right before `cli; hlt` and caused `park`
+            // to return `false`, wake its task immediately without an extra pass.
+            let _ = self.drain_device_irqs();
+        }
         Ok(parked)
     }
 

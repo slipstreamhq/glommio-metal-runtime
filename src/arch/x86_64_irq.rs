@@ -33,6 +33,8 @@ pub const TIMER_VECTOR: u8 = 0xEF;
 pub const WAKE_IPI_VECTOR: u8 = 0xF0;
 /// Local APIC spurious interrupt vector (no EOI issued).
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// First IDT vector reserved for PCIe MSI-X device interrupts (`0x40..=0x4F`).
+pub use crate::irq::{DEVICE_IRQ_SLOTS, DEVICE_IRQ_VECTOR_BASE};
 
 /// Intel/AMD `IA32_TSC_DEADLINE` MSR index.
 const MSR_IA32_TSC_DEADLINE: u32 = 0x0000_06E0;
@@ -244,6 +246,76 @@ unsafe extern "C" fn spurious_irq_stub() {
     naked_asm!("iretq");
 }
 
+const _: () = assert!(core::mem::size_of::<AtomicU64>() == 8);
+
+/// Generates a zero-FPU, lock-free `#[unsafe(naked)]` MSI-X device IRQ stub for
+/// slot `$slot` (IDT vector `DEVICE_IRQ_VECTOR_BASE + $slot`).
+///
+/// Atomically increments `DEVICE_IRQ_COUNTS[$slot]` before setting bit `$slot`
+/// in `DEVICE_IRQ_PENDING`, issues Local APIC EOI, and returns via `iretq`.
+macro_rules! device_irq_stub {
+    ($name:ident, $slot:expr) => {
+        #[unsafe(naked)]
+        unsafe extern "C" fn $name() {
+            naked_asm!(
+                "push rax",
+                "lea rax, [rip + {counts}]",
+                "lock inc qword ptr [rax + {off}]",
+                "lock or qword ptr [rip + {pending}], {bit}",
+                "mov rax, qword ptr [rip + {lapic}]",
+                "test rax, rax",
+                "jz 2f",
+                "mov dword ptr [rax + {eoi}], 0",
+                "2:",
+                "pop rax",
+                "iretq",
+                counts = sym crate::irq::DEVICE_IRQ_COUNTS,
+                pending = sym crate::irq::DEVICE_IRQ_PENDING,
+                off = const ($slot * 8),
+                bit = const (1u32 << $slot),
+                lapic = sym LAPIC_VIRT_BASE,
+                eoi = const LAPIC_REG_EOI,
+            );
+        }
+    };
+}
+
+device_irq_stub!(device_irq_stub_0, 0usize);
+device_irq_stub!(device_irq_stub_1, 1usize);
+device_irq_stub!(device_irq_stub_2, 2usize);
+device_irq_stub!(device_irq_stub_3, 3usize);
+device_irq_stub!(device_irq_stub_4, 4usize);
+device_irq_stub!(device_irq_stub_5, 5usize);
+device_irq_stub!(device_irq_stub_6, 6usize);
+device_irq_stub!(device_irq_stub_7, 7usize);
+device_irq_stub!(device_irq_stub_8, 8usize);
+device_irq_stub!(device_irq_stub_9, 9usize);
+device_irq_stub!(device_irq_stub_10, 10usize);
+device_irq_stub!(device_irq_stub_11, 11usize);
+device_irq_stub!(device_irq_stub_12, 12usize);
+device_irq_stub!(device_irq_stub_13, 13usize);
+device_irq_stub!(device_irq_stub_14, 14usize);
+device_irq_stub!(device_irq_stub_15, 15usize);
+
+const DEVICE_IRQ_STUBS: [unsafe extern "C" fn(); DEVICE_IRQ_SLOTS] = [
+    device_irq_stub_0,
+    device_irq_stub_1,
+    device_irq_stub_2,
+    device_irq_stub_3,
+    device_irq_stub_4,
+    device_irq_stub_5,
+    device_irq_stub_6,
+    device_irq_stub_7,
+    device_irq_stub_8,
+    device_irq_stub_9,
+    device_irq_stub_10,
+    device_irq_stub_11,
+    device_irq_stub_12,
+    device_irq_stub_13,
+    device_irq_stub_14,
+    device_irq_stub_15,
+];
+
 macro_rules! exception_stub_no_err {
     ($name:ident, $vec:expr) => {
         #[unsafe(naked)]
@@ -325,6 +397,10 @@ pub unsafe fn install_idt() {
             IdtEntry::interrupt_gate(ipi_irq_stub as *const () as u64, cs);
         idt.entries[SPURIOUS_VECTOR as usize] =
             IdtEntry::interrupt_gate(spurious_irq_stub as *const () as u64, cs);
+        for (slot, stub) in DEVICE_IRQ_STUBS.iter().enumerate() {
+            let vec = usize::from(DEVICE_IRQ_VECTOR_BASE) + slot;
+            idt.entries[vec] = IdtEntry::interrupt_gate(*stub as *const () as u64, cs);
+        }
         load_idt_on_current_core();
     }
 }
@@ -598,7 +674,7 @@ impl IdleStrategy for ApicHltIdle {
         // valid IDT, and initialized Local APIC timer.
         unsafe {
             disable_interrupts();
-            if inbox.has_pending() {
+            if inbox.has_pending() || inbox.has_pending_device_irq() {
                 enable_interrupts();
                 return false;
             }

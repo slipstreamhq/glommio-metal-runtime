@@ -322,3 +322,136 @@ fn actor_core_runs_end_to_end_on_metal_actor_runtime() {
 
     assert_eq!(final_total, 310);
 }
+
+#[test]
+fn device_irq_wait_wakes_race_free_across_threads_and_handles_ready_fast_path() {
+    use crate::{
+        IrqWaitOutcome, device_irq_count, device_irq_vector, signal_device_irq, wait_for_device_irq,
+    };
+
+    assert_eq!(device_irq_vector(0), Some(0x40));
+    assert_eq!(device_irq_vector(15), Some(0x4F));
+    assert_eq!(device_irq_vector(16), None);
+
+    // Use distinct slots per test so parallel host tests never interfere.
+    const SLOT: u8 = 1;
+
+    // 1. Pre-existing stale IRQ before waiting must NOT trigger a false wake
+    //    if `arm_and_check` returns `false`, and immediate-ready returns `Ready`.
+    signal_device_irq(SLOT);
+    let before = device_irq_count(SLOT);
+
+    let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    ex.run(async {
+        let ready = wait_for_device_irq(SLOT, || true).await;
+        assert_eq!(ready, IrqWaitOutcome::Ready);
+
+        // Stale bit cleared when slot transitions empty -> armed; timeout should fire.
+        let timed_out = timeout(
+            Duration::from_millis(5),
+            wait_for_device_irq(SLOT, || false),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "stale pre-existing IRQ must not spuriously wake"
+        );
+
+        // IRQ firing *inside* `arm_and_check` must be caught by the generation counter.
+        let raced = wait_for_device_irq(SLOT, || {
+            signal_device_irq(SLOT);
+            false
+        })
+        .await;
+        assert_eq!(raced, IrqWaitOutcome::Irq);
+    });
+    assert_eq!(device_irq_count(SLOT), before + 1);
+
+    // 2. Concurrent thread signaling IRQ across 64 rounds (with external hang guard).
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+        let wakes = ex.run(async {
+            let mut count = 0usize;
+            for i in 0..64usize {
+                let armed = Arc::new(AtomicBool::new(false));
+                let armed_bg = Arc::clone(&armed);
+                let producer = std::thread::spawn(move || {
+                    while !armed_bg.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    // Alternate immediate race vs delayed wake after park.
+                    if i % 2 == 1 {
+                        std::thread::sleep(Duration::from_micros(150));
+                    }
+                    signal_device_irq(SLOT);
+                });
+
+                let outcome = wait_for_device_irq(SLOT, || {
+                    armed.store(true, Ordering::Release);
+                    false
+                })
+                .await;
+                assert_eq!(outcome, IrqWaitOutcome::Irq);
+                producer.join().unwrap();
+                count += 1;
+            }
+            count
+        });
+        let _ = done_tx.send(wakes);
+    });
+
+    let wakes = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("device_irq_wait lost a wakeup and timed out");
+    runner.join().unwrap();
+    assert_eq!(wakes, 64);
+}
+
+#[test]
+fn device_irq_multi_waiter_and_cancellation_preserves_siblings() {
+    use crate::{IrqWaitOutcome, signal_device_irq, wait_for_device_irq};
+
+    const SLOT: u8 = 2;
+
+    let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    let inbox = Arc::clone(ex.foreign_wake_inbox());
+
+    let (a, b) = ex.run(async {
+        let t1 = spawn_local(async { wait_for_device_irq(SLOT, || false).await });
+        let t2 = spawn_local(async { wait_for_device_irq(SLOT, || false).await });
+        let t3_cancel = spawn_local(async {
+            timeout(
+                Duration::from_millis(4),
+                wait_for_device_irq(SLOT, || false),
+            )
+            .await
+        });
+
+        // Let t3 time out and drop while t1 and t2 stay registered on SLOT.
+        assert!(t3_cancel.await.is_err());
+        assert_ne!(
+            inbox.watched_irq_mask() & (1u64 << SLOT),
+            0,
+            "cancelling one waiter must keep watched bit set for sibling waiters"
+        );
+
+        // One IRQ must wake BOTH t1 and t2.
+        let producer = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(2));
+            signal_device_irq(SLOT);
+        });
+        let r1 = t1.await;
+        let r2 = t2.await;
+        producer.join().unwrap();
+        (r1, r2)
+    });
+
+    assert_eq!(a, IrqWaitOutcome::Irq);
+    assert_eq!(b, IrqWaitOutcome::Irq);
+    assert_eq!(
+        inbox.watched_irq_mask(),
+        0,
+        "watched_irq_mask must be 0 once all waiters complete"
+    );
+}

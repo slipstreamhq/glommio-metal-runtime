@@ -17,13 +17,13 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     fmt,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     task::Waker,
 };
 
 use glommio_metal_hal::ipi::{IpiSender, IpiWakeNotifier};
 
-use crate::sync::SpinLock;
+use crate::{irq::has_pending_device_irqs, sync::SpinLock};
 
 /// Optional global IPI sender used by foreign wakes to interrupt parked cores.
 static GLOBAL_IPI_SENDER: SpinLock<Option<Arc<dyn IpiSender + Send + Sync>>> = SpinLock::new(None);
@@ -68,6 +68,7 @@ pub struct ForeignWakeInbox {
     executor_id: usize,
     has_pending: AtomicBool,
     latency_wake: AtomicBool,
+    watched_irq_mask: AtomicU64,
     notifier: IpiWakeNotifier<GlobalIpiDispatcher>,
     state: SpinLock<InboxState>,
 }
@@ -79,6 +80,10 @@ impl fmt::Debug for ForeignWakeInbox {
             .field("target_apic_id", &self.notifier.target_apic_id())
             .field("has_pending", &self.has_pending.load(Ordering::Relaxed))
             .field("latency_wake", &self.latency_wake.load(Ordering::Relaxed))
+            .field(
+                "watched_irq_mask",
+                &self.watched_irq_mask.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -91,6 +96,7 @@ impl ForeignWakeInbox {
             executor_id,
             has_pending: AtomicBool::new(false),
             latency_wake: AtomicBool::new(false),
+            watched_irq_mask: AtomicU64::new(0),
             notifier: IpiWakeNotifier::new(target_apic_id, GlobalIpiDispatcher),
             state: SpinLock::new(InboxState {
                 open: true,
@@ -128,14 +134,37 @@ impl ForeignWakeInbox {
         self.latency_wake.load(Ordering::Acquire)
     }
 
+    /// Updates the bitmask of device IRQ slots currently watched by this core.
+    #[inline]
+    pub(crate) fn set_watched_irq_mask(&self, mask: u64) {
+        self.watched_irq_mask.store(mask, Ordering::SeqCst);
+    }
+
+    /// Returns the bitmask of device IRQ slots currently watched by this core.
+    #[inline(always)]
+    pub fn watched_irq_mask(&self) -> u64 {
+        self.watched_irq_mask.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if any hardware device IRQ watched by this core is pending.
+    #[inline(always)]
+    pub fn has_pending_device_irq(&self) -> bool {
+        has_pending_device_irqs(self.watched_irq_mask.load(Ordering::Acquire))
+    }
+
     /// Executes the Dekker `sleep_unless_woken` handshake: sets
-    /// `should_notify = true`, issues a `SeqCst` fence, checks `has_pending()`,
-    /// and invokes `halt` only if no foreign wake arrived beforehand.
+    /// `should_notify = true`, issues a `SeqCst` fence, checks `has_pending()`
+    /// and `has_pending_device_irq()`, and invokes `halt` only if no wake or
+    /// device IRQ arrived beforehand.
     #[inline]
     pub fn sleep_unless_woken<E>(&self, halt: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
         let mut parked = false;
         let _ = self.notifier.sleep_unless_woken(
-            || usize::from(self.has_pending.load(Ordering::Acquire)),
+            || {
+                usize::from(
+                    self.has_pending.load(Ordering::Acquire) || self.has_pending_device_irq(),
+                )
+            },
             || {
                 parked = true;
                 halt()
@@ -196,6 +225,7 @@ impl ForeignWakeInbox {
             st.open = false;
             self.has_pending.store(false, Ordering::Release);
             self.latency_wake.store(false, Ordering::Release);
+            self.watched_irq_mask.store(0, Ordering::Release);
             core::mem::take(&mut st.wakers)
         };
         self.notifier.wake_up();

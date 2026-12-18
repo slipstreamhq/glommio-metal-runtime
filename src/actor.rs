@@ -2,9 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::rc::Rc;
 use core::{future::Future, time::Duration};
 
-use actor_core::runtime::{ActorRuntime, Instant};
+use actor_core::{
+    Actor, ActorConfig, ActorIdGenerator, ExitReason, LocalRef, MailboxConfig, NoCatchBoundary,
+    NodeId, PollBoundary, RunnerHooks, RuntimeHandle, ShardId, local_mailbox,
+    run_actor_with_handles,
+    runtime::{ActorRuntime, Instant},
+};
+use glommio_core::executor::Task;
 
 use crate::backend::{MetalTimer, need_preempt, now, spawn_local, timer, yield_if_needed};
 
@@ -62,4 +69,48 @@ impl ActorRuntime for MetalActorRuntime {
     fn sleep(&self, duration: Duration) -> Self::SleepFuture {
         MetalSleep(timer(duration))
     }
+}
+
+/// Spawns a local [`Actor`] onto the current core's [`crate::MetalExecutor`]
+/// with a bounded local mailbox, returning its [`LocalRef`] and join [`Task`].
+///
+/// Eliminates the standard `ActorIdGenerator` / `RuntimeHandle` /
+/// `NoCatchBoundary` / `local_mailbox` / `run_actor_with_handles` ceremony for
+/// single-actor and per-shard actor startup on bare metal.
+pub fn spawn_local_actor<A, F>(
+    shard_id: u16,
+    mailbox_capacity: usize,
+    factory: F,
+) -> (LocalRef<A::Msg>, Task<ExitReason>)
+where
+    A: Actor + 'static,
+    F: Fn() -> A + 'static,
+{
+    let id_gen = Rc::new(ActorIdGenerator::new(NodeId(0), ShardId(shard_id)));
+    let runtime_handle = RuntimeHandle::new(MetalActorRuntime, Rc::clone(&id_gen));
+    let dyn_boundary: Rc<dyn PollBoundary> = Rc::new(NoCatchBoundary);
+    let actor_id = id_gen.next_id();
+    let (tx, rx) = local_mailbox::<A::Msg>(actor_id, MailboxConfig::bounded(mailbox_capacity));
+    let actor_ref = LocalRef::new(tx);
+    let self_ref = actor_ref.clone();
+    let task = spawn_local(async move {
+        run_actor_with_handles(
+            actor_id,
+            factory,
+            rx,
+            None,
+            Some(self_ref),
+            ActorConfig::default(),
+            MetalActorRuntime,
+            NoCatchBoundary,
+            runtime_handle,
+            dyn_boundary,
+            RunnerHooks {
+                id_gen: Some(id_gen),
+                ..RunnerHooks::default()
+            },
+        )
+        .await
+    });
+    (actor_ref, task)
 }

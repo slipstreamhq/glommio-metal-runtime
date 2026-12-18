@@ -8,10 +8,11 @@
 //! ## Safety & Architecture Boundary
 //!
 //! Algorithmic and runtime orchestration modules (`clock`, `foreign_wake`,
-//! `driver`, `actor`) use `#![forbid(unsafe_code)]`. Hardware-facing `unsafe`
-//! is confined to `sync` (`SpinLock`), `backend` (`LocalContextSlot` `%gs:0` /
-//! `TPIDR_EL1` binding), and `arch::x86_64_irq` (64-bit IDT, PIT TSC
-//! calibration, and Local APIC TSC-deadline / `STI; HLT` idle parking).
+//! `driver`, `irq`, `channel`, `actor`) use `#![forbid(unsafe_code)]`.
+//! Hardware-facing `unsafe` is confined to `sync` (`SpinLock`), `backend`
+//! (`LocalContextSlot` `%gs:0` / `TPIDR_EL1` binding), `boot` (UEFI/ACPI/W^X
+//! SMP bootstrap), and `arch::x86_64_irq` / `arch::x86_64_smp` (64-bit IDT,
+//! PIT TSC calibration, AP trampoline, and Local APIC `STI`/`HLT` idle parking).
 
 #![no_std]
 #![warn(missing_docs, missing_debug_implementations)]
@@ -25,6 +26,9 @@ extern crate std;
 pub mod actor;
 pub mod arch;
 pub mod backend;
+#[cfg(target_arch = "x86_64")]
+pub mod boot;
+pub mod channel;
 pub mod clock;
 pub mod driver;
 pub mod foreign_wake;
@@ -34,13 +38,18 @@ mod sync;
 mod tests;
 
 #[cfg(feature = "actor-core")]
-pub use crate::actor::{MetalActorRuntime, MetalSleep};
+pub use crate::actor::{MetalActorRuntime, MetalSleep, spawn_local_actor};
 pub use crate::{
     backend::{
         MetalBackend, MetalContextSlot, MetalExecutor, MetalExecutorConfig, MetalForeignWake,
         MetalReactor, MetalTimer, WeakMetalBackend, create_task_queue, current_executor_id,
         current_reactor, executor_stats, need_preempt, now, remove_task_queue, sleep, spawn_local,
         spawn_local_into, task_queue_stats, timeout, timer, yield_if_needed, yield_now,
+    },
+    channel::{
+        MetalOneshotReceiver, MetalOneshotSender, MetalReceiver, MetalRecvBatchFuture,
+        MetalRecvFuture, MetalSendFuture, MetalSender, RecvError, SendError, TryRecvError,
+        TrySendError, metal_channel, metal_oneshot, metal_unbounded_channel,
     },
     clock::{MetalClock, hardware_tick_reader},
     driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},

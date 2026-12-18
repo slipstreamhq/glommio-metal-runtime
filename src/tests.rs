@@ -455,3 +455,163 @@ fn device_irq_multi_waiter_and_cancellation_preserves_siblings() {
         "watched_irq_mask must be 0 once all waiters complete"
     );
 }
+
+#[test]
+fn metal_channel_and_oneshot_cross_executor_request_reply_and_batch_drain() {
+    use crate::{metal_oneshot, metal_unbounded_channel};
+    use alloc::vec::Vec;
+
+    enum Req {
+        Add(u64),
+        Sum(crate::MetalOneshotSender<u64>),
+    }
+
+    let (tx, mut rx) = metal_unbounded_channel::<Req>();
+
+    let worker = std::thread::spawn(move || {
+        let ex = MetalExecutor::new(MetalExecutorConfig::spin(1, host_test_clock()));
+        ex.run(async move {
+            let mut sum = 0u64;
+            let mut batch = Vec::with_capacity(64);
+            loop {
+                batch.clear();
+                let n = rx.recv_batch(&mut batch).await;
+                if n == 0 {
+                    break;
+                }
+                for req in batch.drain(..) {
+                    match req {
+                        Req::Add(v) => sum += v,
+                        Req::Sum(reply) => {
+                            let _ = reply.send(sum);
+                        }
+                    }
+                }
+            }
+            sum
+        })
+    });
+
+    let bsp = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    let observed = bsp.run(async move {
+        let mut last = 0u64;
+        for round in 1..=32u64 {
+            for k in 1..=16u64 {
+                tx.try_send(Req::Add(k)).unwrap();
+            }
+            let (rtx, rrx) = metal_oneshot();
+            tx.try_send(Req::Sum(rtx)).unwrap();
+            last = timeout(Duration::from_secs(2), rrx)
+                .await
+                .expect("oneshot reply timed out")
+                .expect("oneshot sender dropped");
+            assert_eq!(last, round * 136);
+        }
+        drop(tx);
+        last
+    });
+
+    let worker_sum = worker.join().unwrap();
+    assert_eq!(observed, 32 * 136);
+    assert_eq!(worker_sum, observed);
+}
+
+#[test]
+fn metal_channel_bounded_backpressure_cancellation_and_close_semantics() {
+    use crate::{RecvError, TryRecvError, TrySendError, metal_channel, metal_oneshot};
+
+    // 1. Oneshot sender drop & receiver drop edge cases.
+    let (otx, orx) = metal_oneshot::<u32>();
+    drop(otx);
+    let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    assert_eq!(ex.run(orx), Err(RecvError));
+
+    let (otx2, orx2) = metal_oneshot::<u32>();
+    drop(orx2);
+    assert!(otx2.is_closed());
+    assert_eq!(otx2.send(99), Err(99));
+
+    // 2. Bounded channel: cancelling one blocked sender must never deadlock a sibling sender.
+    let (tx, mut rx) = metal_channel::<u32>(1);
+    tx.try_send(10).unwrap();
+    assert_eq!(tx.try_send(20), Err(TrySendError::Full(20)));
+
+    let tx_a = tx.clone();
+    let tx_b = tx.clone();
+    let res = ex.run(async move {
+        // Task A times out and cancels while blocked on full channel.
+        let t_a =
+            spawn_local(async move { timeout(Duration::from_millis(5), tx_a.send(20)).await });
+        // Task B waits on the same full channel and MUST succeed once `rx` pops `10`.
+        let t_b = spawn_local(async move { tx_b.send(30).await });
+
+        assert!(
+            t_a.await.is_err(),
+            "t_a should time out while channel is full"
+        );
+        assert_eq!(rx.try_recv(), Ok(10));
+        assert_eq!(
+            timeout(Duration::from_secs(2), t_b)
+                .await
+                .expect("t_b deadlocked"),
+            Ok(())
+        );
+
+        // `close()` rejects new sends while still allowing buffered messages to drain.
+        rx.close();
+        assert_eq!(tx.try_send(40), Err(TrySendError::Closed(40)));
+        assert_eq!(rx.recv().await, Some(30));
+        drop(tx);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(rx.recv().await, None);
+        true
+    });
+    assert!(res);
+}
+
+#[cfg(feature = "actor-core")]
+#[test]
+fn spawn_local_actor_handles_tell_ask_and_stop() {
+    use crate::spawn_local_actor;
+    use actor_core::{Actor, ActorContext, ExitReason, LocalReplyTo};
+
+    enum CounterMsg {
+        Inc(u64),
+        Get(LocalReplyTo<u64>),
+        Stop,
+    }
+
+    struct Counter(u64);
+    impl Actor for Counter {
+        type Msg = CounterMsg;
+        type Error = core::convert::Infallible;
+
+        async fn handle(
+            &mut self,
+            msg: Self::Msg,
+            ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Self::Error> {
+            match msg {
+                CounterMsg::Inc(v) => self.0 += v,
+                CounterMsg::Get(r) => {
+                    let _ = r.send(self.0);
+                }
+                CounterMsg::Stop => ctx.stop(),
+            }
+            Ok(())
+        }
+    }
+
+    let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    let (val, exit) = ex.run(async {
+        let (actor, task) = spawn_local_actor(0, 64, || Counter(0));
+        actor.try_tell(CounterMsg::Inc(17)).unwrap();
+        actor.try_tell(CounterMsg::Inc(25)).unwrap();
+        let v = actor.ask(CounterMsg::Get).await.unwrap();
+        actor.tell(CounterMsg::Stop).await.unwrap();
+        let exit = task.await;
+        (v, exit)
+    });
+    assert_eq!(val, 42);
+    assert_eq!(exit, ExitReason::Normal);
+}

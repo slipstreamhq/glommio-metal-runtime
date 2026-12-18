@@ -1,9 +1,9 @@
 //! Lock-free bare-metal device IRQ notification slots and async waiters.
 //!
 //! Architecture interrupt stubs (for example `x86_64` MSI-X vectors
-//! `0x40..=0x4F`) atomically increment per-slot interrupt counters and set the
-//! corresponding pending bit without acquiring any locks, allocating memory,
-//! or touching FPU/SSE state.
+//! `0x40..=0x7F`) atomically increment per-slot interrupt counters and set the
+//! corresponding pending bit (`lock bts`) without acquiring any locks,
+//! allocating memory, or touching FPU/SSE state.
 //!
 //! Each core's [`MetalReactorDriver`](crate::driver::MetalReactorDriver)
 //! maintains a local registry of waiting tasks and publishes its
@@ -26,41 +26,26 @@ use crate::backend::{MetalReactor, current_reactor};
 
 /// Base x86_64 IDT interrupt vector reserved for PCIe MSI-X device interrupts.
 ///
-/// Vectors `0x40..=0x4F` map 1:1 onto device IRQ slots `0..16`.
+/// Vectors `0x40..=0x7F` map 1:1 onto device IRQ slots `0..64`.
 pub const DEVICE_IRQ_VECTOR_BASE: u8 = 0x40;
 
-/// Number of lock-free device IRQ slots (`0..16`, vectors `0x40..=0x4F`).
-pub const DEVICE_IRQ_SLOTS: usize = 16;
+/// Number of lock-free device IRQ slots (`0..64`, vectors `0x40..=0x7F`),
+/// enabling 1-to-1 per-core PCIe MSI-X routing across up to 64 SMP cores.
+pub const DEVICE_IRQ_SLOTS: usize = 64;
 
 /// Bitmask of device IRQ slots that have fired and not yet been drained.
 ///
-/// Written by hardware ISR stubs (`lock or`) or [`signal_device_irq`], and
+/// Written by hardware ISR stubs (`lock bts`) or [`signal_device_irq`], and
 /// cleared per-core only for slots currently watched by that core.
 pub(crate) static DEVICE_IRQ_PENDING: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic per-slot hardware interrupt counters (incremented before
 /// [`DEVICE_IRQ_PENDING`] is set, providing a race-free generation counter).
-pub(crate) static DEVICE_IRQ_COUNTS: [AtomicU64; DEVICE_IRQ_SLOTS] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+pub(crate) static DEVICE_IRQ_COUNTS: [AtomicU64; DEVICE_IRQ_SLOTS] =
+    [const { AtomicU64::new(0) }; DEVICE_IRQ_SLOTS];
 
-/// Converts a device IRQ slot index (`0..16`) into its x86_64 IDT vector
-/// (`0x40..=0x4F`), returning `None` if `slot >= DEVICE_IRQ_SLOTS`.
+/// Converts a device IRQ slot index (`0..64`) into its x86_64 IDT vector
+/// (`0x40..=0x7F`), returning `None` if `slot >= DEVICE_IRQ_SLOTS`.
 #[inline]
 pub const fn device_irq_vector(slot: u8) -> Option<u8> {
     if (slot as usize) < DEVICE_IRQ_SLOTS {

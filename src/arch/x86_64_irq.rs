@@ -33,7 +33,7 @@ pub const TIMER_VECTOR: u8 = 0xEF;
 pub const WAKE_IPI_VECTOR: u8 = 0xF0;
 /// Local APIC spurious interrupt vector (no EOI issued).
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
-/// First IDT vector reserved for PCIe MSI-X device interrupts (`0x40..=0x4F`).
+/// First IDT vector reserved for PCIe MSI-X device interrupts (`0x40..=0x7F`).
 pub use crate::irq::{DEVICE_IRQ_SLOTS, DEVICE_IRQ_VECTOR_BASE};
 
 /// Intel/AMD `IA32_TSC_DEADLINE` MSR index.
@@ -252,10 +252,11 @@ unsafe extern "C" fn spurious_irq_stub() {
 const _: () = assert!(core::mem::size_of::<AtomicU64>() == 8);
 
 /// Generates a zero-FPU, lock-free `#[unsafe(naked)]` MSI-X device IRQ stub for
-/// slot `$slot` (IDT vector `DEVICE_IRQ_VECTOR_BASE + $slot`).
+/// slot `$slot` (`0..64`, IDT vector `DEVICE_IRQ_VECTOR_BASE + $slot`).
 ///
 /// Atomically increments `DEVICE_IRQ_COUNTS[$slot]` before setting bit `$slot`
-/// in `DEVICE_IRQ_PENDING`, issues Local APIC EOI, and returns via `iretq`.
+/// in `DEVICE_IRQ_PENDING` via `lock bts`, issues Local APIC EOI, and returns
+/// via `iretq`.
 macro_rules! device_irq_stub {
     ($name:ident, $slot:expr) => {
         #[unsafe(naked)]
@@ -264,7 +265,7 @@ macro_rules! device_irq_stub {
                 "push rax",
                 "lea rax, [rip + {counts}]",
                 "lock inc qword ptr [rax + {off}]",
-                "lock or qword ptr [rip + {pending}], {bit}",
+                "lock bts qword ptr [rip + {pending}], {slot}",
                 "mov rax, qword ptr [rip + {lapic}]",
                 "test rax, rax",
                 "jz 2f",
@@ -275,7 +276,7 @@ macro_rules! device_irq_stub {
                 counts = sym crate::irq::DEVICE_IRQ_COUNTS,
                 pending = sym crate::irq::DEVICE_IRQ_PENDING,
                 off = const ($slot * 8),
-                bit = const (1u32 << $slot),
+                slot = const $slot,
                 lapic = sym LAPIC_VIRT_BASE,
                 eoi = const LAPIC_REG_EOI,
             );
@@ -283,41 +284,81 @@ macro_rules! device_irq_stub {
     };
 }
 
-device_irq_stub!(device_irq_stub_0, 0usize);
-device_irq_stub!(device_irq_stub_1, 1usize);
-device_irq_stub!(device_irq_stub_2, 2usize);
-device_irq_stub!(device_irq_stub_3, 3usize);
-device_irq_stub!(device_irq_stub_4, 4usize);
-device_irq_stub!(device_irq_stub_5, 5usize);
-device_irq_stub!(device_irq_stub_6, 6usize);
-device_irq_stub!(device_irq_stub_7, 7usize);
-device_irq_stub!(device_irq_stub_8, 8usize);
-device_irq_stub!(device_irq_stub_9, 9usize);
-device_irq_stub!(device_irq_stub_10, 10usize);
-device_irq_stub!(device_irq_stub_11, 11usize);
-device_irq_stub!(device_irq_stub_12, 12usize);
-device_irq_stub!(device_irq_stub_13, 13usize);
-device_irq_stub!(device_irq_stub_14, 14usize);
-device_irq_stub!(device_irq_stub_15, 15usize);
+macro_rules! define_device_irq_stubs {
+    ($($name:ident => $slot:expr),* $(,)?) => {
+        $(device_irq_stub!($name, $slot);)*
+        const DEVICE_IRQ_STUBS: [unsafe extern "C" fn(); DEVICE_IRQ_SLOTS] = [
+            $($name),*
+        ];
+    };
+}
 
-const DEVICE_IRQ_STUBS: [unsafe extern "C" fn(); DEVICE_IRQ_SLOTS] = [
-    device_irq_stub_0,
-    device_irq_stub_1,
-    device_irq_stub_2,
-    device_irq_stub_3,
-    device_irq_stub_4,
-    device_irq_stub_5,
-    device_irq_stub_6,
-    device_irq_stub_7,
-    device_irq_stub_8,
-    device_irq_stub_9,
-    device_irq_stub_10,
-    device_irq_stub_11,
-    device_irq_stub_12,
-    device_irq_stub_13,
-    device_irq_stub_14,
-    device_irq_stub_15,
-];
+define_device_irq_stubs! {
+    device_irq_stub_0 => 0usize,
+    device_irq_stub_1 => 1usize,
+    device_irq_stub_2 => 2usize,
+    device_irq_stub_3 => 3usize,
+    device_irq_stub_4 => 4usize,
+    device_irq_stub_5 => 5usize,
+    device_irq_stub_6 => 6usize,
+    device_irq_stub_7 => 7usize,
+    device_irq_stub_8 => 8usize,
+    device_irq_stub_9 => 9usize,
+    device_irq_stub_10 => 10usize,
+    device_irq_stub_11 => 11usize,
+    device_irq_stub_12 => 12usize,
+    device_irq_stub_13 => 13usize,
+    device_irq_stub_14 => 14usize,
+    device_irq_stub_15 => 15usize,
+    device_irq_stub_16 => 16usize,
+    device_irq_stub_17 => 17usize,
+    device_irq_stub_18 => 18usize,
+    device_irq_stub_19 => 19usize,
+    device_irq_stub_20 => 20usize,
+    device_irq_stub_21 => 21usize,
+    device_irq_stub_22 => 22usize,
+    device_irq_stub_23 => 23usize,
+    device_irq_stub_24 => 24usize,
+    device_irq_stub_25 => 25usize,
+    device_irq_stub_26 => 26usize,
+    device_irq_stub_27 => 27usize,
+    device_irq_stub_28 => 28usize,
+    device_irq_stub_29 => 29usize,
+    device_irq_stub_30 => 30usize,
+    device_irq_stub_31 => 31usize,
+    device_irq_stub_32 => 32usize,
+    device_irq_stub_33 => 33usize,
+    device_irq_stub_34 => 34usize,
+    device_irq_stub_35 => 35usize,
+    device_irq_stub_36 => 36usize,
+    device_irq_stub_37 => 37usize,
+    device_irq_stub_38 => 38usize,
+    device_irq_stub_39 => 39usize,
+    device_irq_stub_40 => 40usize,
+    device_irq_stub_41 => 41usize,
+    device_irq_stub_42 => 42usize,
+    device_irq_stub_43 => 43usize,
+    device_irq_stub_44 => 44usize,
+    device_irq_stub_45 => 45usize,
+    device_irq_stub_46 => 46usize,
+    device_irq_stub_47 => 47usize,
+    device_irq_stub_48 => 48usize,
+    device_irq_stub_49 => 49usize,
+    device_irq_stub_50 => 50usize,
+    device_irq_stub_51 => 51usize,
+    device_irq_stub_52 => 52usize,
+    device_irq_stub_53 => 53usize,
+    device_irq_stub_54 => 54usize,
+    device_irq_stub_55 => 55usize,
+    device_irq_stub_56 => 56usize,
+    device_irq_stub_57 => 57usize,
+    device_irq_stub_58 => 58usize,
+    device_irq_stub_59 => 59usize,
+    device_irq_stub_60 => 60usize,
+    device_irq_stub_61 => 61usize,
+    device_irq_stub_62 => 62usize,
+    device_irq_stub_63 => 63usize,
+}
 
 macro_rules! exception_stub_no_err {
     ($name:ident, $vec:expr) => {

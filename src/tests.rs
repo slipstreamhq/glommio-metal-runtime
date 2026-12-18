@@ -331,7 +331,8 @@ fn device_irq_wait_wakes_race_free_across_threads_and_handles_ready_fast_path() 
 
     assert_eq!(device_irq_vector(0), Some(0x40));
     assert_eq!(device_irq_vector(15), Some(0x4F));
-    assert_eq!(device_irq_vector(16), None);
+    assert_eq!(device_irq_vector(63), Some(0x7F));
+    assert_eq!(device_irq_vector(64), None);
 
     // Use distinct slots per test so parallel host tests never interfere.
     const SLOT: u8 = 1;
@@ -620,4 +621,36 @@ fn spawn_local_actor_handles_tell_ask_and_stop() {
     });
     assert_eq!(val, 42);
     assert_eq!(exit, ExitReason::Normal);
+}
+
+#[test]
+fn device_irq_64_slots_cover_high_bits_31_32_63() {
+    use crate::{
+        DEVICE_IRQ_SLOTS, IrqWaitOutcome, device_irq_count, device_irq_vector, signal_device_irq,
+        wait_for_device_irq,
+    };
+
+    assert_eq!(DEVICE_IRQ_SLOTS, 64);
+    assert_eq!(device_irq_vector(0), Some(0x40));
+    assert_eq!(device_irq_vector(31), Some(0x5F));
+    assert_eq!(device_irq_vector(32), Some(0x60));
+    assert_eq!(device_irq_vector(63), Some(0x7F));
+    assert_eq!(device_irq_vector(64), None);
+
+    let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    ex.run(async {
+        for slot in [31u8, 32u8, 63u8] {
+            let before = device_irq_count(slot);
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1));
+                signal_device_irq(slot);
+            });
+            let out = timeout(Duration::from_secs(2), wait_for_device_irq(slot, || false))
+                .await
+                .expect("high-slot IRQ wait timed out");
+            assert_eq!(out, IrqWaitOutcome::Irq);
+            t.join().unwrap();
+            assert!(device_irq_count(slot) > before);
+        }
+    });
 }

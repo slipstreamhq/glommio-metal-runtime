@@ -19,7 +19,8 @@ use glommio_core::time::{Clock, MonotonicInstant, NanosInstant};
 use glommio_metal_hal::{
     arch::x86_64::{
         COM1_PORT, Serial16550, calibrate_tsc_from_cpuid, disable_interrupts, enable_interrupts,
-        enable_interrupts_and_halt, halt, has_tsc_deadline, inb, outb, rdtsc, wrmsr,
+        enable_interrupts_and_halt, halt, has_tsc_deadline, inb, outb, rdtsc, read_gs_base,
+        write_gs_base, wrmsr,
     },
     tsc::TscCalibration,
 };
@@ -114,11 +115,76 @@ impl IdtEntry {
     }
 }
 
-/// 10-byte `IDTR` operand passed to `lidt`.
+/// 64-bit code segment selector in the shared kernel GDT.
+pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
+/// 64-bit data segment selector in the shared kernel GDT.
+pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
+
+/// Minimal permanent 64-bit GDT shared identically by the BSP and every AP:
+/// - `0x00`: Null descriptor
+/// - `0x08`: 64-bit CPL 0 code (`L=1, P=1, DPL=0, S=1, Type=0xA`)
+/// - `0x10`: 64-bit CPL 0 data (`P=1, DPL=0, S=1, Type=0x2`)
+#[repr(C, align(16))]
+struct KernelGdt {
+    entries: [u64; 3],
+}
+
+static KERNEL_GDT: KernelGdt = KernelGdt {
+    entries: [
+        0x0000_0000_0000_0000,
+        0x00AF_9A00_0000_FFFF,
+        0x00CF_9200_0000_FFFF,
+    ],
+};
+
+/// 10-byte `GDTR` / `IDTR` operand passed to `lgdt` / `lidt`.
 #[repr(C, packed)]
-struct IdtPointer {
+struct DescriptorTablePointer {
     limit: u16,
     base: u64,
+}
+
+/// Loads the shared 64-bit kernel GDT onto the calling CPU core, reloads `CS = 0x08` and
+/// `DS/ES/SS = 0x10`, and preserves `IA32_GS_BASE` across the segment reload.
+///
+/// Installing one permanent GDT on both the BSP and all APs guarantees every
+/// core uses the exact same code selector (`0x08`) referenced by the shared IDT.
+///
+/// # Safety
+///
+/// Must execute at CPL 0 with interrupts disabled.
+pub unsafe fn load_kernel_gdt() {
+    // SAFETY: Caller guarantees CPL 0 with interrupts disabled.
+    unsafe {
+        let saved_gs_base = read_gs_base();
+        let gdtr = DescriptorTablePointer {
+            limit: (core::mem::size_of::<KernelGdt>() - 1) as u16,
+            base: core::ptr::addr_of!(KERNEL_GDT) as u64,
+        };
+        asm!(
+            "lgdt [{gdtr}]",
+            "push {cs}",
+            "lea {tmp}, [rip + 2f]",
+            "push {tmp}",
+            "retfq",
+            "2:",
+            "mov ds, {ds:x}",
+            "mov es, {ds:x}",
+            "mov ss, {ds:x}",
+            "xor {tmp:e}, {tmp:e}",
+            "mov fs, {tmp:x}",
+            "mov gs, {tmp:x}",
+            gdtr = in(reg) &gdtr,
+            cs = const KERNEL_CODE_SELECTOR as u64,
+            ds = in(reg) KERNEL_DATA_SELECTOR as u64,
+            tmp = out(reg) _,
+            options(preserves_flags),
+        );
+        // Reloading `gs` clears `IA32_GS_BASE`; restore it immediately.
+        if saved_gs_base != 0 {
+            write_gs_base(saved_gs_base);
+        }
+    }
 }
 
 /// Aligned 256-entry 64-bit IDT shared across cores (immutable after setup).
@@ -130,16 +196,6 @@ struct IdtTable {
 static mut IDT: IdtTable = IdtTable {
     entries: [IdtEntry::MISSING; 256],
 };
-
-#[inline]
-fn read_cs() -> u16 {
-    let cs: u16;
-    // SAFETY: Reading the CS segment register is always valid in 64-bit mode.
-    unsafe {
-        asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
-    }
-    cs
-}
 
 /// Hot Local APIC Timer IRQ stub (`TIMER_VECTOR = 0xEF`).
 ///
@@ -245,17 +301,18 @@ extern "sysv64" fn fatal_exception_handler(vector: u64, error_code: u64, rip: u6
     }
 }
 
-/// Populates the shared 64-bit IDT (inheriting the current `CS` selector) and
-/// loads it via `lidt`.
+/// Loads the shared 64-bit kernel GDT, populates the shared 64-bit IDT targeting
+/// [`KERNEL_CODE_SELECTOR`] (`0x08`), and loads it via `lidt`.
 ///
 /// # Safety
 ///
 /// Must be called once during early CPL 0 single-threaded BSP startup (with
 /// interrupts disabled) before enabling interrupts or initializing APs.
 pub unsafe fn install_idt() {
-    let cs = read_cs();
+    let cs = KERNEL_CODE_SELECTOR;
     // SAFETY: Caller guarantees single-threaded BSP setup before `sti`.
     unsafe {
+        load_kernel_gdt();
         let idt = &mut *core::ptr::addr_of_mut!(IDT);
         idt.entries[0] = IdtEntry::interrupt_gate(exc_de_stub as *const () as u64, cs);
         idt.entries[6] = IdtEntry::interrupt_gate(exc_ud_stub as *const () as u64, cs);
@@ -280,7 +337,7 @@ pub unsafe fn install_idt() {
 /// [`install_idt`] must have already completed on the BSP and execution must be
 /// at CPL 0.
 pub unsafe fn load_idt_on_current_core() {
-    let idtr = IdtPointer {
+    let idtr = DescriptorTablePointer {
         limit: (core::mem::size_of::<IdtTable>() - 1) as u16,
         base: core::ptr::addr_of!(IDT) as u64,
     };
@@ -428,6 +485,42 @@ pub unsafe fn init_local_apic_timer(lapic_virt_base: usize) {
                 u32::from(TIMER_VECTOR),
             );
             USING_TSC_DEADLINE.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Enables the Local APIC and configures the Local APIC timer on an Application
+/// Processor (AP), reusing the timer mode and calibration established by the
+/// BSP in [`init_local_apic_timer`].
+///
+/// # Safety
+///
+/// Must execute at CPL 0 on an AP after the BSP has completed [`install_idt`]
+/// and [`init_local_apic_timer`].
+pub unsafe fn init_local_apic_on_ap(lapic_virt_base: usize) {
+    // SAFETY: Caller guarantees CPL 0 and valid mapped Local APIC MMIO page.
+    unsafe {
+        lapic_write(
+            lapic_virt_base,
+            LAPIC_REG_SVR,
+            0x100 | u32::from(SPURIOUS_VECTOR),
+        );
+        if USING_TSC_DEADLINE.load(Ordering::Acquire) {
+            lapic_write(
+                lapic_virt_base,
+                LAPIC_REG_LVT_TIMER,
+                (0b10 << 17) | u32::from(TIMER_VECTOR),
+            );
+            asm!("mfence", options(nostack, preserves_flags));
+            wrmsr(MSR_IA32_TSC_DEADLINE, 0);
+        } else {
+            lapic_write(lapic_virt_base, LAPIC_REG_TIMER_DIV, 0x3);
+            lapic_write(lapic_virt_base, LAPIC_REG_TIMER_INIT, 0);
+            lapic_write(
+                lapic_virt_base,
+                LAPIC_REG_LVT_TIMER,
+                u32::from(TIMER_VECTOR),
+            );
         }
     }
 }

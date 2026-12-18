@@ -9,7 +9,8 @@ Pure-Rust `#![no_std]` + `alloc` bare-metal Glommio runtime (Layer 1) implementi
 - **`driver`** (`#![forbid(unsafe_code)]`): `MetalReactorDriver` implementing `glommio_core::reactor::ReactorDriver` with lazy userspace TSC preemption checks, `Latency::Matters` preemption tightening, foreign wake draining, and pluggable `IdleStrategy` (`SpinIdle` or hardware `ApicHltIdle`).
 - **`backend`**: `MetalContextSlot` (`%gs:0` / `TPIDR_EL1` on bare metal, `thread_local!` on host), `MetalBackend`, `MetalExecutor`, and async helpers (`spawn_local`, `sleep`, `timeout`, `yield_if_needed`, `create_task_queue`).
 - **`actor`** (`#![forbid(unsafe_code)]`, feature `actor-core`): Zero-sized `MetalActorRuntime` implementing `actor_core::ActorRuntime`.
-- **`arch::x86_64_irq`**: 64-bit IDT with stable `#[unsafe(naked)]` XMM-safe IRQ stubs (`TIMER_VECTOR`, `WAKE_IPI_VECTOR`, `SPURIOUS_VECTOR`, CPU fault diagnostics), 8254 PIT Channel 2 TSC calibration fallback, Local APIC TSC-deadline and one-shot timer setup, and race-free `CLI -> check -> arm timer -> STI; HLT` (`ApicHltIdle`).
+- **`arch::x86_64_irq`**: Shared permanent 64-bit GDT (`load_kernel_gdt`), 64-bit IDT with stable `#[unsafe(naked)]` XMM-safe IRQ stubs (`TIMER_VECTOR`, `WAKE_IPI_VECTOR`, `SPURIOUS_VECTOR`, CPU fault diagnostics), 8254 PIT Channel 2 TSC calibration fallback, Local APIC TSC-deadline and one-shot timer setup (BSP and AP), and race-free `CLI -> check -> arm timer -> STI; HLT` (`ApicHltIdle`).
+- **`arch::x86_64_smp`**: 16-bit -> 32-bit -> 64-bit AP startup trampoline (`TRAMPOLINE_PHYS = 0x8000`) and Intel MP Spec `INIT -> SIPI -> SIPI` multi-core bring-up (`boot_aps`), binding per-core `PerCpuBlock`s (`IA32_GS_BASE`), shared GDT/IDT, and Local APIC timers across all CPUs.
 
 ## Verification
 

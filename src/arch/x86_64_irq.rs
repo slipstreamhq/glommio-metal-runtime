@@ -124,8 +124,11 @@ pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
 
 /// Minimal permanent 64-bit GDT shared identically by the BSP and every AP:
 /// - `0x00`: Null descriptor
-/// - `0x08`: 64-bit CPL 0 code (`L=1, P=1, DPL=0, S=1, Type=0xA`)
-/// - `0x10`: 64-bit CPL 0 data (`P=1, DPL=0, S=1, Type=0x2`)
+/// - `0x08`: 64-bit CPL 0 code (`L=1, P=1, DPL=0, S=1, Type=0xB` Execute/Read/Accessed)
+/// - `0x10`: 64-bit CPL 0 data (`P=1, DPL=0, S=1, Type=0x3` Read/Write/Accessed)
+///
+/// The Accessed bit (bit 40) is pre-set so hardware segment loads never attempt
+/// a write into `.rdata` when Ring-0 `CR0.WP` + W^X page tables are active.
 #[repr(C, align(16))]
 struct KernelGdt {
     entries: [u64; 3],
@@ -134,8 +137,8 @@ struct KernelGdt {
 static KERNEL_GDT: KernelGdt = KernelGdt {
     entries: [
         0x0000_0000_0000_0000,
-        0x00AF_9A00_0000_FFFF,
-        0x00CF_9200_0000_FFFF,
+        0x00AF_9B00_0000_FFFF,
+        0x00CF_9300_0000_FFFF,
     ],
 };
 

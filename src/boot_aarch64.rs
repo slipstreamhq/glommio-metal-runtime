@@ -18,8 +18,8 @@ use core::{
 use glommio_metal_hal::{
     DirectMapFrameProvider,
     acpi::{
-        CpuTopology, MadtInfo, McfgInfo, SratInfo, parse_fadt_arm, parse_madt, parse_mcfg,
-        parse_root_sdt_entries, parse_rsdp, parse_sdt_header, parse_spcr, parse_srat,
+        CpuTopology, FadtPowerInfo, MadtInfo, McfgInfo, SratInfo, parse_fadt_arm, parse_madt,
+        parse_mcfg, parse_root_sdt_entries, parse_rsdp, parse_sdt_header, parse_spcr, parse_srat,
     },
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     arch::aarch64::{
@@ -80,6 +80,7 @@ static SMP_RUNNER_FN: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static SMP_PAYLOAD_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static SMP_SHARED_PTRS: AtomicPtr<*const ()> = AtomicPtr::new(ptr::null_mut());
 static SMP_APS_DONE: AtomicUsize = AtomicUsize::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 type ApRunnerFn = fn(u32, u32, usize, *const (), *const ()) -> !;
 
@@ -1084,6 +1085,38 @@ pub unsafe fn halt_forever() -> ! {
 ///
 /// Must only be called at EL1 under PSCI-capable firmware/QEMU.
 pub unsafe fn qemu_exit(_exit_code: u32) -> ! {
+    // SAFETY: Caller guarantees EL1 execution with PSCI available.
+    unsafe { psci_system_off(PSCI_USE_HVC.load(Ordering::Acquire)) }
+}
+
+/// Returns `None` on hardware-reduced ARM64 platforms (which use PSCI
+/// `SYSTEM_OFF` rather than x86 FADT PM1 I/O ports).
+#[inline]
+#[must_use]
+pub fn acpi_power_info() -> Option<FadtPowerInfo> {
+    None
+}
+
+/// Latches a graceful shutdown request observable via [`power_button_pressed`].
+#[inline]
+pub fn request_graceful_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Returns `true` if a graceful shutdown was requested via
+/// [`request_graceful_shutdown`].
+#[inline]
+pub fn power_button_pressed() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+/// Powers off the ARM64 VM/machine cleanly via PSCI `SYSTEM_OFF`.
+///
+/// # Safety
+///
+/// Must only be called at EL1 on Core 0 after AP cores have parked and all
+/// durable state has been flushed.
+pub unsafe fn system_power_off() -> ! {
     // SAFETY: Caller guarantees EL1 execution with PSCI available.
     unsafe { psci_system_off(PSCI_USE_HVC.load(Ordering::Acquire)) }
 }

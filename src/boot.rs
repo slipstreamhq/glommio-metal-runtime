@@ -28,20 +28,22 @@ use core::{
     future::Future,
     panic::PanicInfo,
     ptr, slice,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering},
 };
 
 use glommio_metal_hal::{
     DirectMapFrameProvider,
     acpi::{
-        CpuTopology, MadtInfo, McfgInfo, SratInfo, parse_madt, parse_mcfg, parse_root_sdt_entries,
-        parse_rsdp, parse_sdt_header, parse_srat,
+        ACPI_PM1_STS_PWRBTN, CpuTopology, FadtPowerInfo, MadtInfo, McfgInfo, SratInfo,
+        parse_dsdt_s5_sleep_types, parse_fadt_power, parse_madt, parse_mcfg,
+        parse_root_sdt_entries, parse_rsdp, parse_sdt_header, parse_srat,
     },
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     arch::x86_64::{
-        COM1_PORT, LocalApic, LocalApicIpiSender, Serial16550, activate_hardened_page_tables,
-        cpuid_initial_apic_id, disable_interrupts, enable_nx_and_write_protect, enable_simd_xsave,
-        halt, has_1gib_pages, invlpg, qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
+        COM1_PORT, LocalApic, LocalApicIpiSender, Serial16550, acpi_s5_power_off,
+        activate_hardened_page_tables, cpuid_initial_apic_id, disable_interrupts,
+        enable_nx_and_write_protect, enable_simd_xsave, halt, has_1gib_pages, invlpg, inw, outw,
+        qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
     },
     bootstrap_frame_allocator,
     frame_alloc::PhysFrameAllocator,
@@ -133,6 +135,15 @@ static SMP_RUNNER_FN: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static SMP_PAYLOAD_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static SMP_SHARED_PTRS: AtomicPtr<*const ()> = AtomicPtr::new(ptr::null_mut());
 static SMP_APS_DONE: AtomicUsize = AtomicUsize::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACPI_POWER_VALID: AtomicBool = AtomicBool::new(false);
+static ACPI_PM1A_EVT_BLK: AtomicU16 = AtomicU16::new(0);
+static ACPI_PM1B_EVT_BLK: AtomicU16 = AtomicU16::new(0);
+static ACPI_PM1A_CNT_BLK: AtomicU16 = AtomicU16::new(0);
+static ACPI_PM1B_CNT_BLK: AtomicU16 = AtomicU16::new(0);
+static ACPI_SLP_TYPA: AtomicU8 = AtomicU8::new(0xFF);
+static ACPI_SLP_TYPB: AtomicU8 = AtomicU8::new(0xFF);
+static ACPI_FIXED_PWRBTN: AtomicBool = AtomicBool::new(false);
 
 type ApRunnerFn = fn(u32, u32, usize, *const (), *const ()) -> !;
 
@@ -403,6 +414,20 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
                     b"APIC" => madt = Some(Box::new(parse_madt(bytes).expect("parse ACPI MADT"))),
                     b"SRAT" => srat = Some(Box::new(parse_srat(bytes).expect("parse ACPI SRAT"))),
                     b"MCFG" => mcfg = Some(parse_mcfg(bytes).expect("parse ACPI MCFG")),
+                    b"FACP" => {
+                        if let Ok(mut pwr) = parse_fadt_power(bytes) {
+                            if let Some(dsdt_phys) = pwr.dsdt_addr {
+                                // SAFETY: Identity-mapped ACPI DSDT firmware table.
+                                let dsdt_bytes = unsafe { read_acpi_table(dsdt_phys) };
+                                if let Some((typa, typb)) = parse_dsdt_s5_sleep_types(dsdt_bytes) {
+                                    pwr.slp_typa = Some(typa);
+                                    pwr.slp_typb = Some(typb);
+                                }
+                            }
+                            // SAFETY: CPL 0 early boot with valid ACPI FADT PM1 I/O ports.
+                            unsafe { install_acpi_power_info(pwr) };
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1101,4 +1126,130 @@ pub unsafe fn halt_forever() -> ! {
 pub unsafe fn qemu_exit(exit_code: u32) -> ! {
     // SAFETY: Caller guarantees CPL 0 QEMU execution with `isa-debug-exit`.
     unsafe { qemu_debug_exit(exit_code) }
+}
+
+unsafe fn install_acpi_power_info(pwr: FadtPowerInfo) {
+    ACPI_PM1A_EVT_BLK.store(pwr.pm1a_evt_blk, Ordering::Relaxed);
+    ACPI_PM1B_EVT_BLK.store(pwr.pm1b_evt_blk, Ordering::Relaxed);
+    ACPI_PM1A_CNT_BLK.store(pwr.pm1a_cnt_blk, Ordering::Relaxed);
+    ACPI_PM1B_CNT_BLK.store(pwr.pm1b_cnt_blk, Ordering::Relaxed);
+    ACPI_SLP_TYPA.store(pwr.slp_typa.unwrap_or(0xFF), Ordering::Relaxed);
+    ACPI_SLP_TYPB.store(pwr.slp_typb.unwrap_or(0xFF), Ordering::Relaxed);
+    ACPI_FIXED_PWRBTN.store(pwr.fixed_power_button, Ordering::Relaxed);
+    // Clear any stale power-button status bit (W1C) left latched by firmware.
+    if pwr.pm1a_evt_blk != 0 {
+        // SAFETY: Valid ACPI FADT PM1a_STS I/O port at CPL 0.
+        unsafe { outw(pwr.pm1a_evt_blk, ACPI_PM1_STS_PWRBTN) };
+    }
+    if pwr.pm1b_evt_blk != 0 {
+        // SAFETY: Valid ACPI FADT PM1b_STS I/O port at CPL 0.
+        unsafe { outw(pwr.pm1b_evt_blk, ACPI_PM1_STS_PWRBTN) };
+    }
+    ACPI_POWER_VALID.store(true, Ordering::Release);
+}
+
+/// Returns the ACPI FADT/DSDT power-management registers discovered at boot,
+/// if present.
+#[must_use]
+pub fn acpi_power_info() -> Option<FadtPowerInfo> {
+    if !ACPI_POWER_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let typa = ACPI_SLP_TYPA.load(Ordering::Relaxed);
+    let typb = ACPI_SLP_TYPB.load(Ordering::Relaxed);
+    Some(FadtPowerInfo {
+        pm1a_evt_blk: ACPI_PM1A_EVT_BLK.load(Ordering::Relaxed),
+        pm1b_evt_blk: ACPI_PM1B_EVT_BLK.load(Ordering::Relaxed),
+        pm1a_cnt_blk: ACPI_PM1A_CNT_BLK.load(Ordering::Relaxed),
+        pm1b_cnt_blk: ACPI_PM1B_CNT_BLK.load(Ordering::Relaxed),
+        dsdt_addr: None,
+        slp_typa: (typa <= 7).then_some(typa),
+        slp_typb: (typb <= 7).then_some(typb),
+        fixed_power_button: ACPI_FIXED_PWRBTN.load(Ordering::Relaxed),
+        hw_reduced: false,
+    })
+}
+
+/// Latches a graceful shutdown request observable via [`power_button_pressed`].
+#[inline]
+pub fn request_graceful_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Returns `true` if a graceful shutdown was requested either programmatically
+/// ([`request_graceful_shutdown`]) or by the hypervisor/firmware pressing the
+/// virtual ACPI power button (`PM1a_STS.PWRBTN_STS` / `PM1b_STS.PWRBTN_STS`,
+/// as triggered by QEMU `system_powerdown` and AWS EC2 Nitro `stop-instances`
+/// / `terminate-instances`).
+#[inline]
+pub fn power_button_pressed() -> bool {
+    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        return true;
+    }
+    if !ACPI_POWER_VALID.load(Ordering::Acquire) {
+        return false;
+    }
+    let evt_a = ACPI_PM1A_EVT_BLK.load(Ordering::Relaxed);
+    if evt_a != 0 {
+        // SAFETY: Validated ACPI FADT PM1a_STS I/O port at CPL 0.
+        let sts = unsafe { inw(evt_a) };
+        if (sts & ACPI_PM1_STS_PWRBTN) != 0 {
+            // SAFETY: Write-1-to-clear `PWRBTN_STS`.
+            unsafe { outw(evt_a, ACPI_PM1_STS_PWRBTN) };
+            SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    let evt_b = ACPI_PM1B_EVT_BLK.load(Ordering::Relaxed);
+    if evt_b != 0 {
+        // SAFETY: Validated ACPI FADT PM1b_STS I/O port at CPL 0.
+        let sts = unsafe { inw(evt_b) };
+        if (sts & ACPI_PM1_STS_PWRBTN) != 0 {
+            // SAFETY: Write-1-to-clear `PWRBTN_STS`.
+            unsafe { outw(evt_b, ACPI_PM1_STS_PWRBTN) };
+            SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+/// Powers off the machine cleanly via ACPI S5 (`PM1a_CNT_BLK` / `PM1b_CNT_BLK`
+/// with DSDT `\_S5_` sleep type), allowing QEMU and AWS EC2 Nitro to terminate
+/// in seconds instead of waiting for the hypervisor ACPI timeout.
+///
+/// # Safety
+///
+/// Must only be called at CPL 0 on Core 0 after AP cores have parked and all
+/// durable state (NVMe WAL) has been flushed.
+pub unsafe fn system_power_off() -> ! {
+    use glommio_metal_hal::acpi::ACPI_PM1_CNT_SLP_EN;
+
+    let cnt_a = ACPI_PM1A_CNT_BLK.load(Ordering::Relaxed);
+    let cnt_b = ACPI_PM1B_CNT_BLK.load(Ordering::Relaxed);
+    let typa = ACPI_SLP_TYPA.load(Ordering::Relaxed);
+    let typb = ACPI_SLP_TYPB.load(Ordering::Relaxed);
+
+    if cnt_a != 0 || cnt_b != 0 {
+        if typa <= 7 {
+            let eff_b = if typb <= 7 { typb } else { typa };
+            // SAFETY: Valid ACPI FADT PM1 control ports and DSDT S5 sleep types.
+            unsafe { acpi_s5_power_off(cnt_a, cnt_b, typa, eff_b) };
+        }
+        // Fallback when DSDT `_S5_` was absent: try Q35 (`0`) then i440fx/Nitro (`5`).
+        // SAFETY: Valid ACPI FADT PM1 control ports at CPL 0.
+        unsafe {
+            disable_interrupts();
+            for candidate in [0u8, 5u8] {
+                if cnt_a != 0 {
+                    outw(cnt_a, (u16::from(candidate) << 10) | ACPI_PM1_CNT_SLP_EN);
+                }
+                if cnt_b != 0 {
+                    outw(cnt_b, (u16::from(candidate) << 10) | ACPI_PM1_CNT_SLP_EN);
+                }
+            }
+        }
+    }
+    // SAFETY: Permanent halt fallback if ACPI S5 did not cut power.
+    unsafe { halt_forever() }
 }

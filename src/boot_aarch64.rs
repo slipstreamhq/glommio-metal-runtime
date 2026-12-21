@@ -23,7 +23,7 @@ use glommio_metal_hal::{
     },
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     arch::aarch64::{
-        DEFAULT_QEMU_PL011_BASE, GicV3, GicV3IpiSender, Pl011Uart, WAKE_SGI_ID,
+        Arm64Uart, DEFAULT_QEMU_PL011_BASE, GicV3, GicV3IpiSender, WAKE_SGI_ID,
         activate_hardened_page_tables, calibrate_generic_timer, cntvct_el0,
         current_mpidr_affinity_u32, disable_interrupts, disarm_physical_timer,
         disarm_virtual_timer, enable_fp_simd, psci_system_off, read_per_cpu_self_ptr,
@@ -46,8 +46,9 @@ use crate::{
     MetalClock, MetalExecutor, MetalExecutorConfig,
     arch::{
         aarch64_irq::{
-            GicWfiIdle, install_exception_vectors, ipi_irq_count as arch_ipi_irq_count, pl011_base,
-            set_pl011_base, timer_irq_count as arch_timer_irq_count,
+            GicWfiIdle, active_arm64_uart, install_exception_vectors,
+            ipi_irq_count as arch_ipi_irq_count, set_arm64_uart,
+            timer_irq_count as arch_timer_irq_count,
         },
         aarch64_smp::{ApArm64StartSpec, boot_aps_psci, park_ap_forever},
     },
@@ -82,17 +83,18 @@ static SMP_APS_DONE: AtomicUsize = AtomicUsize::new(0);
 
 type ApRunnerFn = fn(u32, u32, usize, *const (), *const ()) -> !;
 
-/// Architecture-neutral bare-metal serial console (`PL011` on `aarch64`, `COM1`
-/// on `x86_64`).
+/// Architecture-neutral bare-metal serial console (`PL011` or `16550 MMIO` via
+/// ACPI `SPCR` on `aarch64`, `COM1` on `x86_64`).
 #[derive(Debug, Clone, Copy)]
-pub struct MetalSerial(Pl011Uart);
+pub struct MetalSerial(Arm64Uart);
 
 impl MetalSerial {
-    /// Opens the active PL011 serial console (using ACPI SPCR or QEMU default).
+    /// Opens the active ARM64 serial console (PL011 or 16550 MMIO from ACPI
+    /// `SPCR`, or QEMU `virt` PL011 default).
     #[inline]
     pub fn new() -> Self {
-        // SAFETY: Identity-mapped PL011 MMIO base configured during boot.
-        Self(unsafe { Pl011Uart::from_phys(pl011_base()) })
+        // SAFETY: Identity-mapped UART MMIO base configured during early boot.
+        Self(unsafe { active_arm64_uart() })
     }
 }
 
@@ -313,6 +315,17 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             disarm_virtual_timer();
         }
 
+        // Discover ACPI SPCR before heap/frame setup so any early panic prints
+        // cleanly on both QEMU PL011 and AWS Graviton 16550 MMIO consoles.
+        // SAFETY: UEFI identity-maps ACPI tables across ExitBootServices.
+        let (uart_phys, uart_is_pl011, uart_stride) =
+            unsafe { Self::discover_early_spcr(rsdp_phys) };
+        set_arm64_uart(uart_phys, uart_is_pl011, uart_stride);
+        if config.init_com1 {
+            // SAFETY: Identity-mapped UART MMIO base discovered via SPCR or QEMU default.
+            unsafe { active_arm64_uart().init_if_disabled() };
+        }
+
         // SAFETY: `UEFI_MMAP_BUF[..mmap_len]` was written by `GetMemoryMap`.
         let mmap_bytes =
             unsafe { slice::from_raw_parts(ptr::addr_of!(UEFI_MMAP_BUF).cast::<u8>(), mmap_len) };
@@ -349,14 +362,8 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         let memory_map = Box::new(memory_map);
         // Parse ACPI tables into heap storage so ARM64 UEFI's 128 KiB boot stack stays tiny.
         // SAFETY: Identity-mapped ACPI firmware tables.
-        let (tables, pl011_phys, psci_use_hvc) =
+        let (tables, psci_use_hvc) =
             unsafe { Self::parse_acpi_boxed(rsdp_phys, memory_map, bsp_apic_id) };
-
-        set_pl011_base(pl011_phys);
-        if config.init_com1 {
-            // SAFETY: Identity-mapped PL011 MMIO base discovered via SPCR or QEMU default.
-            unsafe { Pl011Uart::from_phys(pl011_phys).init_if_disabled() };
-        }
         PSCI_USE_HVC.store(psci_use_hvc, Ordering::Release);
 
         Self {
@@ -364,7 +371,7 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             config,
             tables,
             bsp_apic_id,
-            pl011_phys,
+            pl011_phys: uart_phys,
             psci_use_hvc,
             direct_map,
             free_bytes,
@@ -373,24 +380,51 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
     }
 
     #[inline(never)]
+    unsafe fn discover_early_spcr(rsdp_phys: PhysAddr) -> (PhysAddr, bool, usize) {
+        let default_uart = (PhysAddr::new(DEFAULT_QEMU_PL011_BASE), true, 4usize);
+        // SAFETY: Identity-mapped ACPI RSDP.
+        let Ok(rsdp) = parse_rsdp(unsafe { read_phys_slice(rsdp_phys, 36) }) else {
+            return default_uart;
+        };
+        let root_sdt_phys = rsdp.xsdt_addr.unwrap_or(rsdp.rsdt_addr);
+        // SAFETY: Identity-mapped ACPI root SDT.
+        let root_bytes = unsafe { read_acpi_table(root_sdt_phys) };
+        let mut table_addrs = [PhysAddr::ZERO; 128];
+        let Ok(table_count) = parse_root_sdt_entries(root_bytes, &mut table_addrs) else {
+            return default_uart;
+        };
+        for &addr in &table_addrs[..table_count] {
+            // SAFETY: Identity-mapped ACPI table.
+            let bytes = unsafe { read_acpi_table(addr) };
+            if let Ok((hdr, _)) = parse_sdt_header(bytes)
+                && &hdr.signature == b"SPCR"
+                && let Ok(spcr) = parse_spcr(bytes)
+                && let Some(base) = spcr.mmio_base
+            {
+                return (base, spcr.is_pl011(), spcr.mmio_reg_stride());
+            }
+        }
+        default_uart
+    }
+
+    #[inline(never)]
     unsafe fn parse_acpi_boxed(
         rsdp_phys: PhysAddr,
         memory_map: Box<MemoryMap>,
         bsp_apic_id: u32,
-    ) -> (Box<EarlyBootTables>, PhysAddr, bool) {
+    ) -> (Box<EarlyBootTables>, bool) {
         // SAFETY: Identity-mapped ACPI firmware tables.
         let rsdp = parse_rsdp(unsafe { read_phys_slice(rsdp_phys, 36) }).expect("parse RSDP");
         let root_sdt_phys = rsdp.xsdt_addr.unwrap_or(rsdp.rsdt_addr);
         // SAFETY: Identity-mapped ACPI root SDT.
         let root_bytes = unsafe { read_acpi_table(root_sdt_phys) };
-        let mut table_addrs = [PhysAddr::ZERO; 64];
+        let mut table_addrs = [PhysAddr::ZERO; 128];
         let table_count =
             parse_root_sdt_entries(root_bytes, &mut table_addrs).expect("parse ACPI root SDT");
 
         let mut madt: Option<Box<MadtInfo>> = None;
         let mut srat: Option<Box<SratInfo>> = None;
         let mut mcfg: Option<McfgInfo> = None;
-        let mut spcr = None;
         let mut fadt_arm = None;
         for &addr in &table_addrs[..table_count] {
             // SAFETY: Identity-mapped ACPI table.
@@ -400,16 +434,12 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
                     b"APIC" => madt = Some(Box::new(parse_madt(bytes).expect("parse ACPI MADT"))),
                     b"SRAT" => srat = Some(Box::new(parse_srat(bytes).expect("parse ACPI SRAT"))),
                     b"MCFG" => mcfg = Some(parse_mcfg(bytes).expect("parse ACPI MCFG")),
-                    b"SPCR" => spcr = parse_spcr(bytes).ok(),
                     b"FACP" => fadt_arm = parse_fadt_arm(bytes).ok(),
                     _ => {}
                 }
             }
         }
 
-        let pl011_phys = spcr
-            .and_then(|s| s.mmio_base)
-            .unwrap_or_else(|| PhysAddr::new(DEFAULT_QEMU_PL011_BASE));
         let psci_use_hvc = fadt_arm.is_none_or(|f| !f.psci_compliant || f.psci_use_hvc);
         let madt = madt.expect("ACPI MADT missing");
         let topology = Box::new(CpuTopology::from_acpi(&madt, srat.as_deref(), bsp_apic_id));
@@ -420,7 +450,7 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
             mcfg,
             topology,
         });
-        (tables, pl011_phys, psci_use_hvc)
+        (tables, psci_use_hvc)
     }
 
     /// Parsed ACPI MADT table.

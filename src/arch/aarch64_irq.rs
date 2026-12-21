@@ -6,16 +6,16 @@
 use core::{
     arch::global_asm,
     fmt::Write as _,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 use glommio_core::time::{Clock, MonotonicInstant, NanosInstant};
 use glommio_metal_hal::{
     addr::PhysAddr,
     arch::aarch64::{
-        DEFAULT_QEMU_PL011_BASE, Pl011Uart, arm_virtual_timer, current_mpidr_affinity_u32,
-        disable_interrupts, disarm_virtual_timer, enable_interrupts, read_ttbr0_el1, wfi,
-        write_vbar_el1,
+        Arm64Uart, DEFAULT_QEMU_PL011_BASE, Mmio16550Uart, Pl011Uart, arm_virtual_timer,
+        current_mpidr_affinity_u32, disable_interrupts, disarm_virtual_timer, enable_interrupts,
+        read_ttbr0_el1, wfi, write_vbar_el1,
     },
 };
 
@@ -33,19 +33,60 @@ use crate::{
 static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Number of GICv3 cross-core wake SGI IPIs (`SGI 0`) serviced.
 static IPI_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
-/// Physical MMIO base address of the PL011 UART used by exception diagnostics.
-static PL011_BASE: AtomicU64 = AtomicU64::new(DEFAULT_QEMU_PL011_BASE);
+/// Physical MMIO base address of the active ARM64 UART used by exception and
+/// serial diagnostics (`0x0900_0000` QEMU PL011 default, overridden by SPCR).
+static UART_BASE: AtomicU64 = AtomicU64::new(DEFAULT_QEMU_PL011_BASE);
+/// Active ARM64 UART programming model (`0` = PL011, `1`/`2`/`4` = 16550 MMIO
+/// register byte stride).
+static UART_KIND: AtomicU8 = AtomicU8::new(0);
 
-/// Updates the PL011 UART MMIO base address used for crash/serial logging.
+/// Updates the active ARM64 UART to a PL011 at `phys`.
 #[inline]
 pub fn set_pl011_base(phys: PhysAddr) {
-    PL011_BASE.store(phys.as_u64(), Ordering::Release);
+    set_arm64_uart(phys, true, 4);
 }
 
-/// Returns the active PL011 UART MMIO physical base address.
+/// Configures the active ARM64 serial UART from ACPI `SPCR` discovery
+/// (`is_pl011 == true` selects PL011; `false` selects 16550 MMIO with `stride`
+/// byte register spacing `1`, `2`, or `4`).
+#[inline]
+pub fn set_arm64_uart(phys: PhysAddr, is_pl011: bool, stride: usize) {
+    let kind = if is_pl011 {
+        0u8
+    } else {
+        match stride {
+            2 => 2,
+            4 => 4,
+            _ => 1,
+        }
+    };
+    UART_BASE.store(phys.as_u64(), Ordering::Release);
+    UART_KIND.store(kind, Ordering::Release);
+}
+
+/// Returns the active ARM64 UART MMIO physical base address.
 #[inline]
 pub fn pl011_base() -> PhysAddr {
-    PhysAddr::new(PL011_BASE.load(Ordering::Acquire))
+    PhysAddr::new(UART_BASE.load(Ordering::Acquire))
+}
+
+/// Opens the active ARM64 serial console (PL011 or 16550 MMIO).
+///
+/// # Safety
+///
+/// The active UART physical base address must be identity-mapped as Device MMIO.
+#[inline]
+pub unsafe fn active_arm64_uart() -> Arm64Uart {
+    let base = PhysAddr::new(UART_BASE.load(Ordering::Acquire));
+    let kind = UART_KIND.load(Ordering::Acquire);
+    match kind {
+        // SAFETY: Caller guarantees active UART MMIO is identity-mapped.
+        0 => Arm64Uart::Pl011(unsafe { Pl011Uart::from_phys(base) }),
+        // SAFETY: Caller guarantees active UART MMIO is identity-mapped.
+        stride => {
+            Arm64Uart::Mmio16550(unsafe { Mmio16550Uart::from_phys(base, usize::from(stride)) })
+        }
+    }
 }
 
 /// Returns the total number of EL1 Virtual Timer IRQs (`PPI 27`) handled so far.
@@ -257,8 +298,8 @@ extern "C" fn aarch64_fatal_exception_rust(frame: &Aarch64ExceptionFrame) -> ! {
     );
     let _ = format_aarch64_esr(frame.esr_el1, &mut summary);
 
-    // SAFETY: Identity-mapped PL011 MMIO base configured during early boot.
-    let mut serial = unsafe { Pl011Uart::from_phys(pl011_base()) };
+    // SAFETY: Identity-mapped UART MMIO base configured from ACPI SPCR during early boot.
+    let mut serial = unsafe { active_arm64_uart() };
     let _ = writeln!(
         serial,
         "\n[glommio-metal] FATAL CPU EXCEPTION: {}",

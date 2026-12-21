@@ -34,16 +34,16 @@ use core::{
 use glommio_metal_hal::{
     DirectMapFrameProvider,
     acpi::{
-        ACPI_PM1_STS_PWRBTN, CpuTopology, FadtPowerInfo, MadtInfo, McfgInfo, SratInfo,
-        parse_dsdt_s5_sleep_types, parse_fadt_power, parse_madt, parse_mcfg,
-        parse_root_sdt_entries, parse_rsdp, parse_sdt_header, parse_srat,
+        ACPI_PM1_CNT_SCI_EN, ACPI_PM1_EN_PWRBTN, ACPI_PM1_STS_PWRBTN, CpuTopology, FadtPowerInfo,
+        MadtInfo, McfgInfo, SratInfo, parse_dsdt_s5_sleep_types, parse_fadt_power, parse_madt,
+        parse_mcfg, parse_root_sdt_entries, parse_rsdp, parse_sdt_header, parse_srat,
     },
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     arch::x86_64::{
         COM1_PORT, LocalApic, LocalApicIpiSender, Serial16550, acpi_s5_power_off,
         activate_hardened_page_tables, cpuid_initial_apic_id, disable_interrupts,
-        enable_nx_and_write_protect, enable_simd_xsave, halt, has_1gib_pages, invlpg, inw, outw,
-        qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
+        enable_nx_and_write_protect, enable_simd_xsave, halt, has_1gib_pages, invlpg, inw, outb,
+        outw, qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
     },
     bootstrap_frame_allocator,
     frame_alloc::PhysFrameAllocator,
@@ -139,8 +139,11 @@ static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ACPI_POWER_VALID: AtomicBool = AtomicBool::new(false);
 static ACPI_PM1A_EVT_BLK: AtomicU16 = AtomicU16::new(0);
 static ACPI_PM1B_EVT_BLK: AtomicU16 = AtomicU16::new(0);
+static ACPI_PM1_EVT_LEN: AtomicU8 = AtomicU8::new(4);
 static ACPI_PM1A_CNT_BLK: AtomicU16 = AtomicU16::new(0);
 static ACPI_PM1B_CNT_BLK: AtomicU16 = AtomicU16::new(0);
+static ACPI_SMI_CMD: AtomicU16 = AtomicU16::new(0);
+static ACPI_ENABLE_VAL: AtomicU8 = AtomicU8::new(0);
 static ACPI_SLP_TYPA: AtomicU8 = AtomicU8::new(0xFF);
 static ACPI_SLP_TYPB: AtomicU8 = AtomicU8::new(0xFF);
 static ACPI_FIXED_PWRBTN: AtomicBool = AtomicBool::new(false);
@@ -1129,21 +1132,53 @@ pub unsafe fn qemu_exit(exit_code: u32) -> ! {
 }
 
 unsafe fn install_acpi_power_info(pwr: FadtPowerInfo) {
+    let evt_len = pwr.pm1_evt_len.max(4);
+    let en_offset = u16::from(evt_len / 2);
+
     ACPI_PM1A_EVT_BLK.store(pwr.pm1a_evt_blk, Ordering::Relaxed);
     ACPI_PM1B_EVT_BLK.store(pwr.pm1b_evt_blk, Ordering::Relaxed);
+    ACPI_PM1_EVT_LEN.store(evt_len, Ordering::Relaxed);
     ACPI_PM1A_CNT_BLK.store(pwr.pm1a_cnt_blk, Ordering::Relaxed);
     ACPI_PM1B_CNT_BLK.store(pwr.pm1b_cnt_blk, Ordering::Relaxed);
+    ACPI_SMI_CMD.store(pwr.smi_cmd, Ordering::Relaxed);
+    ACPI_ENABLE_VAL.store(pwr.acpi_enable, Ordering::Relaxed);
     ACPI_SLP_TYPA.store(pwr.slp_typa.unwrap_or(0xFF), Ordering::Relaxed);
     ACPI_SLP_TYPB.store(pwr.slp_typb.unwrap_or(0xFF), Ordering::Relaxed);
     ACPI_FIXED_PWRBTN.store(pwr.fixed_power_button, Ordering::Relaxed);
-    // Clear any stale power-button status bit (W1C) left latched by firmware.
+
+    // Transition chipset/hypervisor into ACPI mode (ACPI 6.5 §4.8.2.5) if not
+    // already enabled so hypervisors (QEMU ICH9/PIIX4, AWS Nitro) deliver
+    // power-button events to `PM1_STS`. Legacy 8259 PIC and IO-APIC IRQ 9 stay
+    // masked so SCI never raises an unhandled interrupt.
+    if pwr.smi_cmd != 0 && pwr.acpi_enable != 0 && pwr.pm1a_cnt_blk != 0 {
+        // SAFETY: Valid ACPI FADT PM1a_CNT and SMI_CMD I/O ports at CPL 0 with CLI.
+        let cnt = unsafe { inw(pwr.pm1a_cnt_blk) };
+        if (cnt & ACPI_PM1_CNT_SCI_EN) == 0 {
+            // SAFETY: Standard ACPI handoff write to FADT.SMI_CMD at CPL 0.
+            unsafe { outb(pwr.smi_cmd, pwr.acpi_enable) };
+        }
+    }
+
+    // Clear any stale power-button status bit (W1C) and arm `PM1_EN.PWRBTN_EN`
+    // so QEMU `system_powerdown` and AWS EC2 Nitro stop/terminate latch
+    // `PM1_STS.PWRBTN_STS`.
     if pwr.pm1a_evt_blk != 0 {
-        // SAFETY: Valid ACPI FADT PM1a_STS I/O port at CPL 0.
-        unsafe { outw(pwr.pm1a_evt_blk, ACPI_PM1_STS_PWRBTN) };
+        // SAFETY: Valid ACPI FADT PM1a_STS / PM1a_EN I/O ports at CPL 0.
+        unsafe {
+            outw(pwr.pm1a_evt_blk, ACPI_PM1_STS_PWRBTN);
+            let en_port = pwr.pm1a_evt_blk.wrapping_add(en_offset);
+            let cur_en = inw(en_port);
+            outw(en_port, cur_en | ACPI_PM1_EN_PWRBTN);
+        }
     }
     if pwr.pm1b_evt_blk != 0 {
-        // SAFETY: Valid ACPI FADT PM1b_STS I/O port at CPL 0.
-        unsafe { outw(pwr.pm1b_evt_blk, ACPI_PM1_STS_PWRBTN) };
+        // SAFETY: Valid ACPI FADT PM1b_STS / PM1b_EN I/O ports at CPL 0.
+        unsafe {
+            outw(pwr.pm1b_evt_blk, ACPI_PM1_STS_PWRBTN);
+            let en_port = pwr.pm1b_evt_blk.wrapping_add(en_offset);
+            let cur_en = inw(en_port);
+            outw(en_port, cur_en | ACPI_PM1_EN_PWRBTN);
+        }
     }
     ACPI_POWER_VALID.store(true, Ordering::Release);
 }
@@ -1160,8 +1195,11 @@ pub fn acpi_power_info() -> Option<FadtPowerInfo> {
     Some(FadtPowerInfo {
         pm1a_evt_blk: ACPI_PM1A_EVT_BLK.load(Ordering::Relaxed),
         pm1b_evt_blk: ACPI_PM1B_EVT_BLK.load(Ordering::Relaxed),
+        pm1_evt_len: ACPI_PM1_EVT_LEN.load(Ordering::Relaxed),
         pm1a_cnt_blk: ACPI_PM1A_CNT_BLK.load(Ordering::Relaxed),
         pm1b_cnt_blk: ACPI_PM1B_CNT_BLK.load(Ordering::Relaxed),
+        smi_cmd: ACPI_SMI_CMD.load(Ordering::Relaxed),
+        acpi_enable: ACPI_ENABLE_VAL.load(Ordering::Relaxed),
         dsdt_addr: None,
         slp_typa: (typa <= 7).then_some(typa),
         slp_typb: (typb <= 7).then_some(typb),

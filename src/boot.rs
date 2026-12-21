@@ -40,8 +40,8 @@ use glommio_metal_hal::{
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     arch::x86_64::{
         COM1_PORT, LocalApic, LocalApicIpiSender, Serial16550, activate_hardened_page_tables,
-        cpuid_initial_apic_id, disable_interrupts, enable_nx_and_write_protect, halt,
-        has_1gib_pages, invlpg, qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
+        cpuid_initial_apic_id, disable_interrupts, enable_nx_and_write_protect, enable_simd_xsave,
+        halt, has_1gib_pages, invlpg, qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
     },
     bootstrap_frame_allocator,
     frame_alloc::PhysFrameAllocator,
@@ -329,7 +329,10 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         };
 
         // SAFETY: CPL 0 immediately after ExitBootServices.
-        unsafe { disable_interrupts() };
+        unsafe {
+            disable_interrupts();
+            let _ = enable_simd_xsave();
+        }
 
         // SAFETY: `UEFI_MMAP_BUF[..mmap_len]` was written by `GetMemoryMap`.
         let mmap_bytes =

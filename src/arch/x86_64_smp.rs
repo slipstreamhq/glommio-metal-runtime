@@ -20,7 +20,9 @@ use core::{
 
 use glommio_core::time::{Clock, MonotonicInstant};
 use glommio_metal_hal::{
-    arch::x86_64::{LocalApic, disable_interrupts, halt, rdmsr, read_cr3, write_gs_base},
+    arch::x86_64::{
+        LocalApic, disable_interrupts, enable_simd_xsave, halt, rdmsr, read_cr3, write_gs_base,
+    },
     per_cpu::PerCpuBlock,
 };
 
@@ -185,6 +187,7 @@ extern "sysv64" fn ap_trampoline_entry(ctx_ptr: *const ApLaunchContext) -> ! {
     // SAFETY: Running at CPL 0 with interrupts disabled on the new AP.
     unsafe {
         disable_interrupts();
+        let _ = enable_simd_xsave();
         load_kernel_gdt();
         load_idt_on_current_core();
         (*per_cpu).bind_self_ptr();

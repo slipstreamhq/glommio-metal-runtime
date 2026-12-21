@@ -37,12 +37,16 @@ pub mod crash;
 pub mod driver;
 pub mod foreign_wake;
 pub mod irq;
+#[cfg(feature = "shardheap")]
+pub mod shardheap_hooks;
 mod sync;
 #[cfg(test)]
 mod tests;
 
 #[cfg(feature = "actor-core")]
 pub use crate::actor::{MetalActorRuntime, MetalSleep, spawn_local_actor};
+#[cfg(feature = "shardheap")]
+pub use crate::shardheap_hooks::ShardHeapHooks;
 pub use crate::{
     backend::{
         MetalBackend, MetalContextSlot, MetalExecutor, MetalExecutorConfig, MetalForeignWake,
@@ -72,3 +76,5 @@ pub use crate::{
 
 pub use glommio_core;
 pub use glommio_metal_hal;
+#[cfg(feature = "shardheap")]
+pub use glommio_metal_shardheap;

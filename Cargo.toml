@@ -15,7 +15,7 @@ actor-core = ["dep:actor-core"]
 shardheap = ["dep:glommio-metal-shardheap"]
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "6d4ce89", default-features = false, optional = true }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "65a6f28", default-features = false, optional = true }
 glommio-core = { git = "https://github.com/glommio/glommio.git", rev = "689063b8", default-features = false }
 glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", default-features = false, features = ["alloc"] }
 glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "9376a62", optional = true }

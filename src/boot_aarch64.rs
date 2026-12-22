@@ -1120,3 +1120,23 @@ pub unsafe fn system_power_off() -> ! {
     // SAFETY: Caller guarantees EL1 execution with PSCI available.
     unsafe { psci_system_off(PSCI_USE_HVC.load(Ordering::Acquire)) }
 }
+
+/// Read-only `.rdata` canary used by [`trigger_wx_rodata_fault`] to verify
+/// hardware EL1 W^X Data Abort Permission Fault enforcement on `TTBR0_EL1`.
+static RODATA_CANARY: [u8; 64] = [0x5A; 64];
+
+/// Deliberately writes to a read-only `.rdata` page to prove hardware EL1 W^X
+/// page-table enforcement traps with a Data Abort Permission Fault.
+///
+/// # Safety
+///
+/// Intentionally triggers a fatal hardware fault and never returns; invoke
+/// only from explicit W^X diagnostic/verification hooks.
+pub unsafe fn trigger_wx_rodata_fault() -> ! {
+    let addr = core::hint::black_box(RODATA_CANARY.as_ptr() as usize);
+    // SAFETY: Caller explicitly requested a fatal W^X verification fault.
+    unsafe {
+        core::arch::asm!("strb wzr, [{}]", in(reg) addr, options(nostack));
+    }
+    panic!("expected W^X fault on .rdata write did not trap");
+}

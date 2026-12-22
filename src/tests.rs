@@ -323,6 +323,52 @@ fn actor_core_runs_end_to_end_on_metal_actor_runtime() {
     assert_eq!(final_total, 310);
 }
 
+#[cfg(feature = "actor-core")]
+#[test]
+fn metal_actor_system_full_orchestration_works() {
+    use actor_core::{Actor, ActorContext, ReplyTo};
+
+    enum PingMsg {
+        Add(u64),
+        Get(ReplyTo<u64>),
+    }
+
+    struct AccActor(u64);
+
+    impl Actor for AccActor {
+        type Msg = PingMsg;
+        type Error = &'static str;
+
+        async fn handle(
+            &mut self,
+            msg: Self::Msg,
+            _ctx: &mut ActorContext<Self>,
+        ) -> Result<(), Self::Error> {
+            match msg {
+                PingMsg::Add(v) => self.0 += v,
+                PingMsg::Get(reply) => {
+                    let _ = reply.send(self.0);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let ex = MetalExecutor::new(MetalExecutorConfig::spin(0, host_test_clock()));
+    let got = ex.run(async {
+        let sys = crate::MetalActorSystem::new();
+        let actor_ref: crate::MetalActorRef<PingMsg> = sys.spawn(|| AccActor(10));
+        actor_ref.tell(PingMsg::Add(32)).await.unwrap();
+        let ans = actor_ref
+            .ask_timeout(Duration::from_secs(1), PingMsg::Get)
+            .await
+            .unwrap();
+        sys.shutdown().await;
+        ans
+    });
+    assert_eq!(got, 42);
+}
+
 #[test]
 fn device_irq_wait_wakes_race_free_across_threads_and_handles_ready_fast_path() {
     use crate::{

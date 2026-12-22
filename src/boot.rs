@@ -1291,3 +1291,23 @@ pub unsafe fn system_power_off() -> ! {
     // SAFETY: Permanent halt fallback if ACPI S5 did not cut power.
     unsafe { halt_forever() }
 }
+
+/// Read-only `.rdata` canary used by [`trigger_wx_rodata_fault`] to verify
+/// hardware `CR0.WP` + W^X `#PF` enforcement on hardened identity page tables.
+static RODATA_CANARY: [u8; 64] = [0x5A; 64];
+
+/// Deliberately writes to a read-only `.rdata` page to prove hardware `CR0.WP`
+/// W^X page-table enforcement traps with a Page Fault (`#PF`).
+///
+/// # Safety
+///
+/// Intentionally triggers a fatal hardware fault and never returns; invoke
+/// only from explicit W^X diagnostic/verification hooks.
+pub unsafe fn trigger_wx_rodata_fault() -> ! {
+    let addr = core::hint::black_box(RODATA_CANARY.as_ptr() as usize);
+    // SAFETY: Caller explicitly requested a fatal W^X verification fault.
+    unsafe {
+        core::arch::asm!("mov byte ptr [{}], 0", in(reg) addr, options(nostack));
+    }
+    panic!("expected W^X fault on .rdata write did not trap");
+}

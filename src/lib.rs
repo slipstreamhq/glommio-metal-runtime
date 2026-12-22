@@ -44,7 +44,11 @@ mod sync;
 mod tests;
 
 #[cfg(feature = "actor-core")]
-pub use crate::actor::{MetalActorRuntime, MetalSleep, spawn_local_actor};
+pub use crate::actor::{
+    MetalActorRef, MetalActorRuntime, MetalActorSystem, MetalAmbient, MetalEventBus,
+    MetalGroupRouter, MetalPoolRouter, MetalReceptionist, MetalRecipient, MetalShardRegion,
+    MetalShardedCore, MetalSleep, MetalSystemRuntime, spawn_local_actor,
+};
 #[cfg(feature = "shardheap")]
 pub use crate::shardheap_hooks::ShardHeapHooks;
 pub use crate::{

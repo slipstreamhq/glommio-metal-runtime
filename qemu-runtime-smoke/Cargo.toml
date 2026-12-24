@@ -7,11 +7,11 @@ license      = "Apache-2.0 OR MIT"
 publish      = false
 
 [dependencies]
-actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "366eb23", default-features = false }
+actor-core = { git = "https://github.com/slipstreamhq/actor-core.git", rev = "70e7a9f", default-features = false }
 glommio-core = { git = "https://github.com/glommio/glommio.git", rev = "689063b8", default-features = false }
-glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "0cbbbfd", default-features = false, features = ["alloc"] }
+glommio-metal-hal = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "bc61b63", default-features = false, features = ["alloc"] }
 glommio-metal-runtime = { path = "..", features = ["actor-core"] }
-glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "0cbbbfd" }
+glommio-metal-shardheap = { git = "https://github.com/slipstreamhq/glommio-metal-hal.git", rev = "bc61b63" }
 
 [profile.dev]
 panic = "abort"

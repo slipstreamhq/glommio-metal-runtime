@@ -23,19 +23,20 @@ use glommio_metal_hal::{
     },
     addr::{DirectMapOffset, PAGE_SIZE_4K, PhysAddr, VirtAddr},
     arch::aarch64::{
-        Arm64Uart, DEFAULT_QEMU_PL011_BASE, GicV3, GicV3IpiSender, WAKE_SGI_ID,
+        Arm64Uart, DEFAULT_QEMU_PL011_BASE, GicV3, GicV3IpiSender, GicV3Its, WAKE_SGI_ID,
         activate_hardened_page_tables, calibrate_generic_timer, cntvct_el0,
         current_mpidr_affinity_u32, disable_interrupts, disarm_physical_timer,
-        disarm_virtual_timer, enable_fp_simd, psci_system_off, read_per_cpu_self_ptr,
-        reserve_active_ttbr0_tables, wfi, write_tpidr_el1,
+        disarm_virtual_timer, enable_fp_simd, psci_system_off, read_fp_x29,
+        read_per_cpu_self_ptr, reserve_active_ttbr0_tables, wfi, write_tpidr_el1,
     },
+    backtrace::capture_stack_backtrace,
     bootstrap_frame_allocator,
     frame_alloc::PhysFrameAllocator,
     ipi::IpiSender,
     memory_map::MemoryMap,
     paging::{HardenedTableReport, PeImageMap},
     paging_aarch64::build_aarch64_hardened_identity_tables,
-    pe::{MAX_PE_SECTIONS, PeSection, parse_pe_sections},
+    pe::{MAX_PE_SECTIONS, PeSection, parse_pe_build_id, parse_pe_sections},
     per_cpu::PerCpuBlock,
     slab::PageProvider,
     tsc::TscCalibration,
@@ -46,13 +47,16 @@ use crate::{
     MetalClock, MetalExecutor, MetalExecutorConfig,
     arch::{
         aarch64_irq::{
-            GicWfiIdle, active_arm64_uart, install_exception_vectors,
+            GicWfiIdle, active_arm64_uart, install_exception_vectors, install_gic_its,
             ipi_irq_count as arch_ipi_irq_count, set_arm64_uart,
             timer_irq_count as arch_timer_irq_count,
         },
         aarch64_smp::{ApArm64StartSpec, boot_aps_psci, park_ap_forever},
     },
-    crash::{CrashEvent, CrashKind, StackString, invoke_crash_hook},
+    crash::{
+        CrashEvent, CrashKind, StackString, format_crash_build_and_backtrace, image_build_info,
+        invoke_crash_hook, register_image_build_info, serial_ring,
+    },
     install_ipi_sender,
 };
 
@@ -96,6 +100,31 @@ impl MetalSerial {
     pub fn new() -> Self {
         // SAFETY: Identity-mapped UART MMIO base configured during early boot.
         Self(unsafe { active_arm64_uart() })
+    }
+
+    /// Appends `s` into the non-blocking in-RAM serial ring buffer without
+    /// spinning on UART TX FIFO readiness.
+    #[inline]
+    pub fn write_buffered(s: &str) -> usize {
+        serial_ring().push_str(s)
+    }
+
+    /// Drains up to `max_bytes` from the non-blocking serial ring buffer to
+    /// the active ARM64 UART using `try_write_byte`, stopping immediately if
+    /// the TX FIFO is full.
+    ///
+    /// # Safety
+    ///
+    /// Must execute at EL1 with the active UART MMIO mapped.
+    #[inline]
+    pub unsafe fn drain_buffered(&self, max_bytes: usize) -> usize {
+        serial_ring().drain_to(
+            |b| {
+                // SAFETY: Caller guarantees mapped active ARM64 UART MMIO.
+                unsafe { self.0.try_write_byte(b) }
+            },
+            max_bytes,
+        )
     }
 }
 
@@ -555,6 +584,9 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         for r in self.tables.madt.gicr_ranges() {
             all_mmio.push((r.base_addr, u64::from(r.len)));
         }
+        for its in self.tables.madt.gic_its() {
+            all_mmio.push((its.base_addr, 0x2_0000));
+        }
         for core in self.tables.topology.cores() {
             if let Some(gicr) = core.gicr_base_addr {
                 all_mmio.push((gicr, 0x2_0000));
@@ -577,6 +609,9 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         let pe_map = self.loaded_image.and_then(|(image_base, image_size)| {
             // SAFETY: Loaded UEFI image is identity-mapped readable.
             let image_slice = unsafe { read_phys_slice(image_base, image_size as usize) };
+            if let Ok(build_id) = parse_pe_build_id(image_slice) {
+                register_image_build_info(image_base.as_u64(), build_id);
+            }
             let info = parse_pe_sections(image_slice, &mut pe_sections).ok()?;
             Some(PeImageMap {
                 image_base,
@@ -607,15 +642,28 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         SMP_BOOT_TSC.store(boot_tsc, Ordering::Release);
         self.heap.install_clock(cal, boot_tsc);
 
-        // SAFETY: EL1 BSP setup; GICD and GICR ranges are mapped Device-nGnRnE.
-        unsafe {
+        // SAFETY: EL1 BSP setup; GICD, GICR, and optional GIC ITS ranges are mapped Device-nGnRnE.
+        let bsp_rd_phys = unsafe {
             install_exception_vectors();
             GicV3::init_distributor(gicd_phys);
-            let _ = GicV3::init_redistributor_for_current_core(
+            let rd = GicV3::init_redistributor_for_current_core(
                 self.tables.madt.gicr_ranges(),
                 bsp_fallback_gicr,
             );
             GicV3::init_cpu_interface();
+            rd
+        };
+        if let (Some(its_info), Some(rd_phys)) =
+            (self.tables.madt.gic_its().first().copied(), bsp_rd_phys)
+        {
+            let its = self.heap.with_frame_provider(|prov| {
+                // SAFETY: `its_info.base_addr` and `rd_phys` are mapped Device-nGnRnE;
+                // frame allocator hands out identity-mapped Normal RAM pages.
+                unsafe { GicV3Its::init(its_info.base_addr, rd_phys, prov.frames_mut()) }
+            });
+            if let Some(its_drv) = its {
+                install_gic_its(its_drv);
+            }
         }
         // SAFETY: GICv3 Distributor, Redistributor, and CPU interface are live.
         let ipi_sender = unsafe { GicV3IpiSender::new(WAKE_SGI_ID) };
@@ -1016,17 +1064,27 @@ fn emit_panic_crash_event(info: &PanicInfo<'_>, tag: &str) {
     let _ = write!(msg, "[{tag}] PANIC: {info}");
     // SAFETY: Executing at EL1.
     let apic_id = unsafe { current_mpidr_affinity_u32() };
+    let (image_base, build_id) = image_build_info();
+    let fp = read_fp_x29();
+    // SAFETY: Current stack frame above `fp` is mapped readable within 64 KiB.
+    let backtrace =
+        unsafe { capture_stack_backtrace(fp, fp, fp.saturating_add(64 * 1024)) };
+    let mut serial = MetalSerial::new();
+    let _ = format_crash_build_and_backtrace(image_base, build_id, &backtrace, &mut serial);
     let event = CrashEvent {
         kind: CrashKind::Panic,
         vector: 0xFF,
         error_code: 0,
         apic_id,
         rip: 0,
-        rsp: 0,
+        rsp: fp,
         rflags: 0,
         cr2: 0,
         cr3: 0,
         regs: [0; 15],
+        image_base,
+        build_id,
+        backtrace,
         message: msg.as_str(),
     };
     invoke_crash_hook(&event);

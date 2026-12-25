@@ -22,14 +22,16 @@ use glommio_metal_hal::{
         disable_interrupts, enable_interrupts, enable_interrupts_and_halt, halt, has_tsc_deadline,
         inb, outb, rdtsc, read_gs_base, write_gs_base, wrmsr,
     },
+    backtrace::capture_stack_backtrace,
     tsc::TscCalibration,
 };
 
 use crate::{
     clock::MetalClock,
     crash::{
-        CrashEvent, CrashKind, StackString, format_page_fault_flags, invoke_crash_hook,
-        maybe_invoke_exception_exit, x86_exception_name,
+        CrashEvent, CrashKind, StackString, format_crash_build_and_backtrace,
+        format_page_fault_flags, image_build_info, invoke_crash_hook, maybe_invoke_exception_exit,
+        x86_exception_name,
     },
     driver::IdleStrategy,
     foreign_wake::ForeignWakeInbox,
@@ -579,6 +581,13 @@ extern "sysv64" fn fatal_exception_handler(frame: &RawExceptionFrame) -> ! {
         frame.r13, frame.r14, frame.r15
     );
 
+    let (image_base, build_id) = image_build_info();
+    // SAFETY: Stack region `[frame.rsp, frame.rsp + 64 KiB)` is bounded and
+    // `capture_stack_backtrace` validates alignment + strict upward progression.
+    let backtrace =
+        unsafe { capture_stack_backtrace(frame.rbp, frame.rsp, frame.rsp.saturating_add(64 * 1024)) };
+    let _ = format_crash_build_and_backtrace(image_base, build_id, &backtrace, &mut serial);
+
     let event = CrashEvent {
         kind: CrashKind::CpuException,
         vector,
@@ -593,6 +602,9 @@ extern "sysv64" fn fatal_exception_handler(frame: &RawExceptionFrame) -> ! {
             frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp, frame.r8,
             frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15,
         ],
+        image_base,
+        build_id,
+        backtrace,
         message: summary.as_str(),
     };
     invoke_crash_hook(&event);

@@ -13,21 +13,60 @@ use glommio_core::time::{Clock, MonotonicInstant, NanosInstant};
 use glommio_metal_hal::{
     addr::PhysAddr,
     arch::aarch64::{
-        Arm64Uart, DEFAULT_QEMU_PL011_BASE, Mmio16550Uart, Pl011Uart, arm_virtual_timer,
+        Arm64Uart, DEFAULT_QEMU_PL011_BASE, GicV3Its, Mmio16550Uart, Pl011Uart, arm_virtual_timer,
         current_mpidr_affinity_u32, disable_interrupts, disarm_virtual_timer, enable_interrupts,
         read_ttbr0_el1, wfi, write_vbar_el1,
     },
+    backtrace::capture_stack_backtrace,
 };
 
 use crate::{
     clock::MetalClock,
     crash::{
         CrashEvent, CrashKind, StackString, aarch64_exception_class_name, format_aarch64_esr,
-        invoke_crash_hook, maybe_invoke_exception_exit,
+        format_crash_build_and_backtrace, image_build_info, invoke_crash_hook,
+        maybe_invoke_exception_exit,
     },
     driver::IdleStrategy,
     foreign_wake::ForeignWakeInbox,
+    sync::SpinLock,
 };
+
+/// Active ARM64 GICv3 Interrupt Translation Service (when advertised in ACPI MADT Type 15).
+static ARM64_GIC_ITS: SpinLock<Option<GicV3Its>> = SpinLock::new(None);
+
+/// Installs an initialized [`GicV3Its`] controller for hardware PCIe MSI-X LPI routing.
+pub fn install_gic_its(its: GicV3Its) {
+    *ARM64_GIC_ITS.lock() = Some(its);
+}
+
+/// Returns `true` if a hardware GICv3 ITS controller is initialized and active.
+#[inline]
+#[must_use]
+pub fn has_gic_its() -> bool {
+    ARM64_GIC_ITS.lock().is_some()
+}
+
+/// Maps a PCIe MSI-X `(device_id, event_id)` onto bare-metal IRQ `slot` (`0..64`,
+/// LPI `8192 + slot`) via the active GICv3 ITS, returning `(msix_addr, msix_data)`.
+///
+/// Returns `None` if no GICv3 ITS is present (allowing callers to fall back cleanly
+/// to poll mode or timer-assisted waking). Uses pre-allocated boot ITT pages so it
+/// can be called safely from PCIe drivers while holding any frame-allocator lock.
+///
+/// # Safety
+///
+/// Must execute at EL1 after [`install_gic_its`] with mapped ITS MMIO.
+pub unsafe fn map_arm64_msix_lpi(
+    device_id: u32,
+    event_id: u32,
+    slot: u8,
+) -> Option<(u64, u32)> {
+    let mut guard = ARM64_GIC_ITS.lock();
+    let its = guard.as_mut()?;
+    // SAFETY: Active GICv3 ITS initialized at boot with pre-allocated ITT pool.
+    unsafe { its.map_msix_slot(device_id, event_id, slot) }
+}
 
 /// Number of ARMv8 EL1 Virtual Timer interrupts (`PPI 27`) serviced.
 static TIMER_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -156,17 +195,24 @@ global_asm!(
     "b __glommio_arm64_serror_entry",
     ".balign 128",
 
-    // Fast hot-path IRQ stub: saves ONLY x0..x3 (zero NEON/FP state touched).
+    // Fast hot-path IRQ stub: saves ONLY x0..x5 (zero NEON/FP state touched).
+    // Handles:
+    //   - Special/spurious INTIDs 1020..=1023 (return without EOI)
+    //   - EL1 Virtual Timer PPI (INTID 27)
+    //   - Wake SGI IPI (INTID 0)
+    //   - GICv3 ITS PCIe MSI-X LPIs 8192..8256 -> device IRQ slots 0..64
     "__glommio_arm64_irq_entry:",
-    "sub sp, sp, #32",
+    "sub sp, sp, #48",
     "stp x0, x1, [sp, #0]",
     "stp x2, x3, [sp, #16]",
+    "stp x4, x5, [sp, #32]",
     // Acknowledge interrupt via ICC_IAR1_EL1 (S3_0_C12_C12_0)
     "mrs x0, S3_0_C12_C12_0",
     "dsb sy",
-    // Spurious INTID >= 1020 -> return without EOI
-    "cmp x0, #1020",
-    "b.hs 9f",
+    // Special/spurious INTIDs 1020..=1023 -> return without EOI (LPIs start at 8192).
+    "sub x1, x0, #1020",
+    "cmp x1, #4",
+    "b.lo 9f",
     // EL1 Virtual Timer PPI (INTID 27)
     "cmp x0, #27",
     "b.ne 2f",
@@ -183,7 +229,7 @@ global_asm!(
     // Wake SGI IPI (INTID 0)
     "2:",
     "cmp x0, #0",
-    "b.ne 8f",
+    "b.ne 4f",
     "adrp x1, {ipi_cnt}",
     "add x1, x1, :lo12:{ipi_cnt}",
     "3:",
@@ -191,14 +237,40 @@ global_asm!(
     "add x2, x2, #1",
     "stxr w3, x2, [x1]",
     "cbnz w3, 3b",
+    "b 8f",
+    // GICv3 ITS LPI device IRQ slots (INTID 8192..8256 -> slot 0..64)
+    "4:",
+    "sub x1, x0, #8192",
+    "cmp x1, #64",
+    "b.hs 8f",
+    // 1. Increment DEVICE_IRQ_COUNTS[slot] before setting pending bit.
+    "adrp x2, {dev_counts}",
+    "add x2, x2, :lo12:{dev_counts}",
+    "add x2, x2, x1, lsl #3",
+    "5:",
+    "ldaxr x3, [x2]",
+    "add x3, x3, #1",
+    "stlxr w4, x3, [x2]",
+    "cbnz w4, 5b",
+    // 2. Set bit (1 << slot) in DEVICE_IRQ_PENDING.
+    "mov x3, #1",
+    "lsl x3, x3, x1",
+    "adrp x2, {dev_pending}",
+    "add x2, x2, :lo12:{dev_pending}",
+    "6:",
+    "ldaxr x4, [x2]",
+    "orr x4, x4, x3",
+    "stlxr w5, x4, [x2]",
+    "cbnz w5, 6b",
     // End-of-Interrupt via ICC_EOIR1_EL1 (S3_0_C12_C12_1)
     "8:",
     "msr S3_0_C12_C12_1, x0",
     "isb",
     "9:",
+    "ldp x4, x5, [sp, #32]",
     "ldp x2, x3, [sp, #16]",
     "ldp x0, x1, [sp, #0]",
-    "add sp, sp, #32",
+    "add sp, sp, #48",
     "eret",
 
     // Fatal Synchronous / FIQ / SError stubs saving full 304-byte frame.
@@ -251,6 +323,8 @@ global_asm!(
     "b 10b",
     timer_cnt = sym TIMER_IRQ_COUNT,
     ipi_cnt = sym IPI_IRQ_COUNT,
+    dev_counts = sym crate::irq::DEVICE_IRQ_COUNTS,
+    dev_pending = sym crate::irq::DEVICE_IRQ_PENDING,
     fatal_rust = sym aarch64_fatal_exception_rust,
 );
 
@@ -326,6 +400,13 @@ extern "C" fn aarch64_fatal_exception_rust(frame: &Aarch64ExceptionFrame) -> ! {
         frame.x[28], frame.x[29], frame.x[30]
     );
 
+    let (image_base, build_id) = image_build_info();
+    // SAFETY: Stack region `[frame.sp, frame.sp + 64 KiB)` is bounded and
+    // `capture_stack_backtrace` validates alignment + strict upward progression.
+    let backtrace =
+        unsafe { capture_stack_backtrace(frame.x[29], frame.sp, frame.sp.saturating_add(64 * 1024)) };
+    let _ = format_crash_build_and_backtrace(image_base, build_id, &backtrace, &mut serial);
+
     let mut regs = [0u64; 15];
     regs.copy_from_slice(&frame.x[0..15]);
     let event = CrashEvent {
@@ -339,6 +420,9 @@ extern "C" fn aarch64_fatal_exception_rust(frame: &Aarch64ExceptionFrame) -> ! {
         cr2: frame.far_el1,
         cr3: ttbr0,
         regs,
+        image_base,
+        build_id,
+        backtrace,
         message: summary.as_str(),
     };
     invoke_crash_hook(&event);

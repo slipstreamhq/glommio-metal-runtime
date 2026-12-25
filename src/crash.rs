@@ -4,8 +4,111 @@
 
 use core::{
     fmt, ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
+
+use glommio_metal_hal::{
+    backtrace::BacktraceFrames,
+    pe::PeBuildId,
+    serial_ring::{DEFAULT_SERIAL_RING_CAPACITY, SerialRingBuffer},
+};
+
+/// Global lock-free / non-blocking buffered serial log ring shared across cores.
+static BUFFERED_SERIAL_RING: SerialRingBuffer<DEFAULT_SERIAL_RING_CAPACITY> =
+    SerialRingBuffer::new();
+
+/// Returns a reference to the global non-blocking serial log ring buffer.
+#[inline]
+#[must_use]
+pub fn serial_ring() -> &'static SerialRingBuffer<DEFAULT_SERIAL_RING_CAPACITY> {
+    &BUFFERED_SERIAL_RING
+}
+
+static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
+static BUILD_TIMESTAMP: AtomicU32 = AtomicU32::new(0);
+static BUILD_IMAGE_SIZE: AtomicU32 = AtomicU32::new(0);
+static BUILD_HEADER_HASH: AtomicU64 = AtomicU64::new(0);
+static BUILD_RSDS_LO: AtomicU64 = AtomicU64::new(0);
+static BUILD_RSDS_HI: AtomicU64 = AtomicU64::new(0);
+static BUILD_RSDS_AGE: AtomicU32 = AtomicU32::new(0);
+static BUILD_HAS_RSDS: AtomicBool = AtomicBool::new(false);
+
+/// Records the loaded UEFI PE32+ image base and build fingerprint once during
+/// early boot so fatal panics and CPU exceptions include symbolizable relative
+/// backtraces and build IDs.
+pub fn register_image_build_info(image_base: u64, build_id: PeBuildId) {
+    IMAGE_BASE.store(image_base, Ordering::Release);
+    BUILD_TIMESTAMP.store(build_id.timestamp, Ordering::Release);
+    BUILD_IMAGE_SIZE.store(build_id.size_of_image, Ordering::Release);
+    BUILD_HEADER_HASH.store(build_id.header_hash, Ordering::Release);
+    if let Some(guid) = build_id.rsds_guid {
+        let lo = u64::from_le_bytes([
+            guid[0], guid[1], guid[2], guid[3], guid[4], guid[5], guid[6], guid[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15],
+        ]);
+        BUILD_RSDS_LO.store(lo, Ordering::Release);
+        BUILD_RSDS_HI.store(hi, Ordering::Release);
+        BUILD_RSDS_AGE.store(build_id.rsds_age, Ordering::Release);
+        BUILD_HAS_RSDS.store(true, Ordering::Release);
+    } else {
+        BUILD_HAS_RSDS.store(false, Ordering::Release);
+    }
+}
+
+/// Returns the recorded `(image_base, PeBuildId)` registered at boot.
+#[must_use]
+pub fn image_build_info() -> (u64, PeBuildId) {
+    let image_base = IMAGE_BASE.load(Ordering::Acquire);
+    let rsds_guid = if BUILD_HAS_RSDS.load(Ordering::Acquire) {
+        let lo = BUILD_RSDS_LO.load(Ordering::Acquire).to_le_bytes();
+        let hi = BUILD_RSDS_HI.load(Ordering::Acquire).to_le_bytes();
+        let mut g = [0u8; 16];
+        g[..8].copy_from_slice(&lo);
+        g[8..].copy_from_slice(&hi);
+        Some(g)
+    } else {
+        None
+    };
+    (
+        image_base,
+        PeBuildId {
+            timestamp: BUILD_TIMESTAMP.load(Ordering::Acquire),
+            size_of_image: BUILD_IMAGE_SIZE.load(Ordering::Acquire),
+            header_hash: BUILD_HEADER_HASH.load(Ordering::Acquire),
+            rsds_guid,
+            rsds_age: BUILD_RSDS_AGE.load(Ordering::Acquire),
+        },
+    )
+}
+
+/// Formats `image_base`, `build_id`, and frame-pointer `backtrace` into `out`
+/// with zero heap allocation.
+pub fn format_crash_build_and_backtrace(
+    image_base: u64,
+    build_id: PeBuildId,
+    backtrace: &BacktraceFrames,
+    out: &mut impl fmt::Write,
+) -> fmt::Result {
+    writeln!(
+        out,
+        "  image_base={image_base:#018x} build_hash={:#018x} ts={:#010x} img_size={:#x}",
+        build_id.header_hash, build_id.timestamp, build_id.size_of_image
+    )?;
+    if let Some(g) = build_id.rsds_guid {
+        write!(out, "  rsds_guid=")?;
+        for b in g {
+            write!(out, "{b:02x}")?;
+        }
+        writeln!(out, " age={}", build_id.rsds_age)?;
+    }
+    if !backtrace.as_slice().is_empty() {
+        writeln!(out, "  backtrace ({} frames):", backtrace.len)?;
+        backtrace.format_relative(image_base, out)?;
+    }
+    Ok(())
+}
 
 /// Category of fatal crash delivered to a registered [`CrashHook`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +144,12 @@ pub struct CrashEvent<'a> {
     pub cr3: u64,
     /// Saved general-purpose registers (`[rax, rbx, rcx, rdx, rsi, rdi, rbp, r8..r15]`).
     pub regs: [u64; 15],
+    /// Loaded PE32+ image base address (`0` if unknown).
+    pub image_base: u64,
+    /// Loaded PE32+ build fingerprint for offline symbolization.
+    pub build_id: PeBuildId,
+    /// Captured frame-pointer return-address backtrace (zero heap allocation).
+    pub backtrace: BacktraceFrames,
     /// Human-readable fault summary or panic message (UTF-8, stack-formatted).
     pub message: &'a str,
 }

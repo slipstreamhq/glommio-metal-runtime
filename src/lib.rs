@@ -67,8 +67,10 @@ pub use crate::{
     crash::{
         CrashEvent, CrashHook, CrashKind, ExceptionExitHook, StackString,
         aarch64_exception_class_name, clear_crash_hook, clear_exception_exit_hook,
-        format_aarch64_esr, format_page_fault_flags, invoke_crash_hook,
-        maybe_invoke_exception_exit, set_crash_hook, set_exception_exit_hook, x86_exception_name,
+        format_aarch64_esr, format_crash_build_and_backtrace, format_page_fault_flags,
+        image_build_info, invoke_crash_hook, maybe_invoke_exception_exit,
+        register_image_build_info, serial_ring, set_crash_hook, set_exception_exit_hook,
+        x86_exception_name,
     },
     driver::{HardwarePreemptHook, IdleStrategy, MetalReactorDriver, NoHardwarePreempt, SpinIdle},
     foreign_wake::{ForeignWakeInbox, install_ipi_sender},

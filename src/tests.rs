@@ -750,6 +750,9 @@ fn crash_hook_invokes_once_with_reentrancy_guard_and_decodes_pf_flags() {
         cr2: 0xCAFE_BABE,
         cr3: 0x5000,
         regs: [0; 15],
+        image_base: 0x0040_0000,
+        build_id: glommio_metal_hal::pe::PeBuildId::default(),
+        backtrace: glommio_metal_hal::backtrace::BacktraceFrames::new(),
         message: "test #PF",
     };
     invoke_crash_hook(&ev);

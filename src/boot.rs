@@ -43,8 +43,9 @@ use glommio_metal_hal::{
         COM1_PORT, LocalApic, LocalApicIpiSender, Serial16550, acpi_s5_power_off,
         activate_hardened_page_tables, cpuid_initial_apic_id, disable_interrupts,
         enable_nx_and_write_protect, enable_simd_xsave, halt, has_1gib_pages, invlpg, inw, outb,
-        outw, qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, write_gs_base,
+        outw, qemu_debug_exit, rdtsc, read_per_cpu_self_ptr, read_rbp, write_gs_base,
     },
+    backtrace::capture_stack_backtrace,
     bootstrap_frame_allocator,
     frame_alloc::PhysFrameAllocator,
     ipi::IpiSender,
@@ -52,7 +53,7 @@ use glommio_metal_hal::{
     paging::{
         HardenedTableReport, PageFlags, PageTableMapper, PeImageMap, build_hardened_identity_tables,
     },
-    pe::{MAX_PE_SECTIONS, PeSection, parse_pe_sections},
+    pe::{MAX_PE_SECTIONS, PeSection, parse_pe_build_id, parse_pe_sections},
     per_cpu::PerCpuBlock,
     slab::PageProvider,
     tsc::TscCalibration,
@@ -68,7 +69,10 @@ use crate::{
         },
         x86_64_smp::{ApStartSpec, TRAMPOLINE_PHYS, boot_aps, park_ap_forever},
     },
-    crash::{CrashEvent, CrashKind, StackString, invoke_crash_hook},
+    crash::{
+        CrashEvent, CrashKind, StackString, format_crash_build_and_backtrace, image_build_info,
+        invoke_crash_hook, register_image_build_info, serial_ring,
+    },
     install_ipi_sender,
 };
 
@@ -82,6 +86,30 @@ impl MetalSerial {
     #[inline]
     pub const fn new() -> Self {
         Self(Serial16550::new(COM1_PORT))
+    }
+
+    /// Appends `s` into the non-blocking in-RAM serial ring buffer without
+    /// spinning on UART TX FIFO readiness.
+    #[inline]
+    pub fn write_buffered(s: &str) -> usize {
+        serial_ring().push_str(s)
+    }
+
+    /// Drains up to `max_bytes` from the non-blocking serial ring buffer to
+    /// COM1 using `try_write_byte`, stopping immediately if the FIFO is full.
+    ///
+    /// # Safety
+    ///
+    /// Must execute at CPL 0 on x86_64 with COM1 initialized.
+    #[inline]
+    pub unsafe fn drain_buffered(&self, max_bytes: usize) -> usize {
+        serial_ring().drain_to(
+            |b| {
+                // SAFETY: Caller guarantees initialized COM1 at CPL 0.
+                unsafe { self.0.try_write_byte(b) }
+            },
+            max_bytes,
+        )
     }
 }
 
@@ -549,6 +577,9 @@ impl<H: MetalHeapHooks> MetalEarlyBoot<H> {
         let pe_map = self.loaded_image.and_then(|(image_base, image_size)| {
             // SAFETY: Loaded UEFI image is identity-mapped readable.
             let image_slice = unsafe { read_phys_slice(image_base, image_size as usize) };
+            if let Ok(build_id) = parse_pe_build_id(image_slice) {
+                register_image_build_info(image_base.as_u64(), build_id);
+            }
             let info = parse_pe_sections(image_slice, &mut pe_sections).ok()?;
             Some(PeImageMap {
                 image_base,
@@ -1026,17 +1057,27 @@ impl<H: MetalHeapHooks> MetalKernel<H> {
 fn emit_panic_crash_event(info: &PanicInfo<'_>, tag: &str) {
     let mut msg = StackString::<512>::new();
     let _ = write!(msg, "[{tag}] PANIC: {info}");
+    let (image_base, build_id) = image_build_info();
+    let fp = read_rbp();
+    // SAFETY: Current stack frame above `fp` is mapped readable within 64 KiB.
+    let backtrace =
+        unsafe { capture_stack_backtrace(fp, fp, fp.saturating_add(64 * 1024)) };
+    let mut serial = Serial16550::new(COM1_PORT);
+    let _ = format_crash_build_and_backtrace(image_base, build_id, &backtrace, &mut serial);
     let event = CrashEvent {
         kind: CrashKind::Panic,
         vector: 0xFF,
         error_code: 0,
         apic_id: cpuid_initial_apic_id(),
         rip: 0,
-        rsp: 0,
+        rsp: fp,
         rflags: 0,
         cr2: 0,
         cr3: 0,
         regs: [0; 15],
+        image_base,
+        build_id,
+        backtrace,
         message: msg.as_str(),
     };
     invoke_crash_hook(&event);
